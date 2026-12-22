@@ -583,6 +583,19 @@ impl<P: PartitionState> ClusterEngine<P> {
         self.on_control_packet(from, ControlChannel::Handoff, raw, now_ns)
     }
 
+    /// Dynamically ingests newly discovered [`crate::discovery::SeedPeer`]s at
+    /// runtime (for example from an S3 membership manifest or EC2 tag scan).
+    pub fn ingest_discovered_seeds(
+        &mut self,
+        seeds: &[crate::discovery::SeedPeer],
+        now_ns: u64,
+    ) -> Vec<ClusterAction> {
+        let mut out = Vec::new();
+        let ctrl_acts = self.control.ingest_discovered_seeds(seeds, now_ns);
+        self.translate_control_actions(ctrl_acts, now_ns, &mut out);
+        out
+    }
+
     /// Reports completion of an asynchronous S3 snapshot PUT.
     #[allow(clippy::too_many_arguments)]
     pub fn on_s3_put_complete(

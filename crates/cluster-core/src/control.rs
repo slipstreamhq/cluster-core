@@ -769,6 +769,79 @@ impl ClusterControlPlane {
         }
     }
 
+    /// Dynamically ingests newly discovered [`crate::discovery::SeedPeer`]s at
+    /// runtime (for example from an S3 membership manifest or EC2 tag scan).
+    ///
+    /// Enforces [`ClusterPolicy::admit_source_addr`] fail-closed on every seed,
+    /// registers new or re-addressed peers in SWIM, and immediately emits a
+    /// SWIM `Ping` so elastic Auto Scaling Group peers converge without waiting
+    /// for a full gossip cycle.
+    pub fn ingest_discovered_seeds(
+        &mut self,
+        seeds: &[crate::discovery::SeedPeer],
+        now_ns: u64,
+    ) -> Vec<ControlAction> {
+        let mut out = Vec::new();
+        let primary_port = self.config.mux_port.unwrap_or(self.config.swim_port);
+        let swim_now = SwimInstant::from_nanos(now_ns);
+        for seed in seeds {
+            let sid = NodeId(seed.node_id);
+            if sid == self.node_id
+                || (seed.swim_addr.ip() == self.local_ip && seed.swim_addr.port() == primary_port)
+            {
+                continue;
+            }
+            if let Err(violation) = self
+                .policy
+                .admit_source_addr(seed.swim_addr, self.policy_hook.as_deref())
+            {
+                out.push(ControlAction::PolicyRejected { violation });
+                continue;
+            }
+            if self
+                .peer_control_addrs
+                .get(&sid)
+                .is_some_and(|&a| a == seed.swim_addr)
+            {
+                continue;
+            }
+            let same_ip_diff_port =
+                seed.swim_addr.ip() == self.local_ip && seed.swim_addr.port() != primary_port;
+            let mut desc = PeerDescriptor::new(1);
+            if self.config.mux_port.is_some() {
+                desc.set_endpoint(EndpointRole::Mux, seed.swim_addr.port());
+            } else {
+                desc.set_endpoint(EndpointRole::Swim, seed.swim_addr.port());
+                if !same_ip_diff_port {
+                    desc.set_endpoint(EndpointRole::Raft, self.config.raft_port);
+                    desc.set_endpoint(EndpointRole::AppHttp, self.config.app_port);
+                    if let Some(adm) = self.config.admin.effective_port(self.config.app_port) {
+                        desc.set_endpoint(EndpointRole::Admin, adm);
+                    }
+                }
+            }
+            let _ = self
+                .swim
+                .observe_peer(seed.node_id, 1, seed.swim_addr, desc.clone(), swim_now);
+            self.peer_control_addrs.insert(sid, seed.swim_addr);
+            self.peer_descriptors.insert(sid, desc);
+            let seq = self.next_proxy_seq;
+            self.next_proxy_seq = self.next_proxy_seq.wrapping_add(1).max(1);
+            let ping = SwimWireMsg::Ping {
+                seq,
+                sender: self.swim.local_record().clone(),
+                digest: Vec::new(),
+            };
+            out.push(ControlAction::SendControl(ControlEnvelope {
+                to_node: Some(sid),
+                to_addr: seed.swim_addr,
+                channel: ControlChannel::Swim,
+                payload: encode_swim_msg(&ping),
+            }));
+        }
+        out
+    }
+
     /// Consumes a P2P reassembled snapshot previously received for `tablet_id`, if any.
     pub fn take_direct_snapshot(&mut self, tablet_id: u32) -> Option<Vec<u8>> {
         self.direct_ready_snapshots.remove(&tablet_id)

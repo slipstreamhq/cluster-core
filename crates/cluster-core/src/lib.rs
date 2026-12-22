@@ -34,10 +34,14 @@ pub use crate::{
     async_driver::{ControlPlaneDriver, DriverError, SharedTopologyHandle},
     control::{ClusterControlPlane, ControlAction, ControlError, NodeRuntimeInfo},
     discovery::{
-        ClusterBootConfig, DEFAULT_APP_PORT, DEFAULT_MUX_PORT, DEFAULT_NUM_TABLETS,
-        DEFAULT_RAFT_PORT, DEFAULT_SEED_DISCOVERY_INTERVAL, DEFAULT_SWIM_PORT, DiscoveryError,
-        MAX_DISCOVERED_SEEDS, SeedDirectory, SeedDiscovery, SeedPeer, SharedSeedDiscovery,
-        StaticSeedDiscovery, parse_seed_peer, resolve_advertise_addr,
+        BootTransportMode, ClusterBootConfig, DEFAULT_APP_PORT, DEFAULT_MEMBERSHIP_TTL,
+        DEFAULT_MUX_PORT, DEFAULT_NUM_TABLETS, DEFAULT_RAFT_PORT, DEFAULT_SEED_DISCOVERY_INTERVAL,
+        DEFAULT_SWIM_PORT, DiscoveryError, MAX_DISCOVERED_SEEDS, MAX_TLS_MATERIAL_BYTES,
+        MembershipManifestEntry, SeedDirectory, SeedDiscovery, SeedPeer, SharedSeedDiscovery,
+        StaticSeedDiscovery, TlsBootMaterial, bootstrap_lock_key, decode_base64_bounded,
+        decode_bootstrap_record, decode_membership_entry, encode_bootstrap_record,
+        encode_membership_entry, filter_live_seed_peers, membership_object_key, membership_prefix,
+        parse_seed_peer, resolve_advertise_addr,
     },
     handoff::{
         HandoffArtifact, HandoffSource, InMemoryRaftPersistence, PersistenceError,

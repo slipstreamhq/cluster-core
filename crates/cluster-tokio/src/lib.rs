@@ -6,17 +6,22 @@
 //! - [`TokioTransportKind::TcpMux`]: single-port TCP priority mux (zero UDP)
 //! - [`TokioTransportKind::MtlsMux`] (`feature = "tls"`): single-port TLS 1.3
 //!   mutual-TLS priority mux (zero UDP, passes `ClusterProfile::ZeroTrustMtls`)
+//! - [`TokioTransportKind::QuicMux`] (`feature = "quic"`): single-port QUIC v1
+//!   encrypted priority mux with separate control/bulk streams (passes
+//!   `ClusterProfile::QuicMesh`)
 //!
 //! Includes durable CRC32C local disk WAL (`journal-core`), direct peer-to-peer
 //! chunked tablet handoff (`DirectPeerStream`), optional S3 snapshot checkpoints /
-//! cold-node hydration (`s3-tokio`), transparent HTTP/1.1 cross-node forwarding
-//! (`http1-core`, IPv4 & IPv6), and fail-closed [`cluster_core::ClusterPolicy`]
+//! cold-node hydration (`s3-tokio`), transparent HTTP/1.1 or HTTPS/mTLS cross-node
+//! forwarding (`http1-core`, IPv4 & IPv6), and fail-closed [`cluster_core::ClusterPolicy`]
 //! validation at startup.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
 #![cfg_attr(doc, deny(rustdoc::broken_intra_doc_links))]
 
+#[cfg(feature = "quic")]
+pub mod quic;
 pub mod transport;
 
 use std::{
@@ -43,13 +48,17 @@ use journal_core::{
 use s3_core::{ObjectStore, PutCondition, S3Client, S3CoreConfig};
 use s3_tokio::{TokioS3Clock, TokioS3HttpClient, s3_client_tokio};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time,
 };
+#[cfg(feature = "tls")]
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+#[cfg(feature = "quic")]
+pub use crate::quic::TokioQuicConfig;
 #[cfg(feature = "tls")]
 pub use crate::transport::{DEFAULT_CLUSTER_MUX_ALPN, TokioTlsConfig};
 pub use crate::transport::{TokioControlTransport, TokioTransportKind};
@@ -78,6 +87,10 @@ pub struct TokioHostConfig {
     pub http_timeout: Duration,
     /// Maximum accepted HTTP request/forwarded response body bytes (default `1 MiB`).
     pub max_http_body_bytes: usize,
+    /// Optional TLS 1.3 mTLS configuration for encrypting the app HTTP listener
+    /// and transparent cross-node request forwarding (`https://`).
+    #[cfg(feature = "tls")]
+    pub app_tls: Option<TokioTlsConfig>,
 }
 
 impl TokioHostConfig {
@@ -93,13 +106,24 @@ impl TokioHostConfig {
             tick_interval: DEFAULT_TICK_INTERVAL,
             http_timeout: DEFAULT_HTTP_TIMEOUT,
             max_http_body_bytes: DEFAULT_MAX_HTTP_BODY_BYTES,
+            #[cfg(feature = "tls")]
+            app_tls: None,
         }
     }
 
-    /// Selects the control-plane transport (`Udp`, `TcpMux`, or `MtlsMux`).
+    /// Selects the control-plane transport (`Udp`, `TcpMux`, `MtlsMux`, or `QuicMux`).
     #[must_use]
     pub fn with_transport(mut self, transport: TokioTransportKind) -> Self {
         self.transport = transport;
+        self
+    }
+
+    /// Enables TLS 1.3 mTLS encryption for both the app listener and cross-node
+    /// transparent HTTP forwarding.
+    #[cfg(feature = "tls")]
+    #[must_use]
+    pub fn with_app_tls(mut self, tls: TokioTlsConfig) -> Self {
+        self.app_tls = Some(tls);
         self
     }
 
@@ -421,7 +445,7 @@ where
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let mut transport = TokioControlTransport::bind(
+    let mut transport = TokioControlTransport::bind_with_policy(
         cfg.transport.clone(),
         cfg.bind_ip,
         cfg.boot.swim_port,
@@ -430,6 +454,7 @@ where
         cfg.boot.policy.transport.max_frame_bytes,
         cfg.boot.policy.transport.control_priority_reserved_pct,
         cfg.boot.policy.security.require_crc32c,
+        Some(&cfg.boot.policy),
         shutdown_rx.clone(),
     )
     .await?;
@@ -545,7 +570,7 @@ where
         None
     };
 
-    // App HTTP listener (+ shared admin routes when enabled).
+    // App HTTP (or HTTPS/mTLS) listener (+ shared admin routes when enabled).
     let shared_admin = matches!(cfg.boot.admin.mode, AdminMode::SharedPort);
     tasks.push(tokio::spawn(http_accept_loop(
         app_listener,
@@ -555,6 +580,8 @@ where
         false,
         cfg.http_timeout,
         cfg.max_http_body_bytes,
+        #[cfg(feature = "tls")]
+        cfg.app_tls.clone(),
     )));
 
     // Dedicated admin HTTP listener when enabled.
@@ -567,6 +594,8 @@ where
             true,
             cfg.http_timeout,
             cfg.max_http_body_bytes,
+            #[cfg(feature = "tls")]
+            None,
         )));
     }
 
@@ -924,6 +953,7 @@ async fn hydrate_latest(
     Ok(Some((latest.key, out.etag, out.bytes)))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn http_accept_loop(
     listener: TcpListener,
     ev_tx: mpsc::UnboundedSender<CoordinatorEvent>,
@@ -932,7 +962,12 @@ async fn http_accept_loop(
     admin_only: bool,
     timeout: Duration,
     max_body: usize,
+    #[cfg(feature = "tls")] app_tls: Option<TokioTlsConfig>,
 ) {
+    #[cfg(feature = "tls")]
+    let acceptor = app_tls
+        .as_ref()
+        .map(|cfg| TlsAcceptor::from(Arc::clone(&cfg.server_config)));
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
@@ -946,10 +981,42 @@ async fn http_accept_loop(
                 };
                 let _ = stream.set_nodelay(true);
                 let tx = ev_tx.clone();
+                #[cfg(feature = "tls")]
+                let acc = acceptor.clone();
+                #[cfg(feature = "tls")]
+                let fwd_tls = app_tls.clone();
                 tokio::spawn(async move {
+                    #[cfg(feature = "tls")]
+                    if let Some(acceptor) = acc {
+                        if let Ok(Ok(tls_stream)) = time::timeout(timeout, acceptor.accept(stream)).await {
+                            let _ = time::timeout(
+                                timeout,
+                                handle_http_conn(
+                                    tls_stream,
+                                    tx,
+                                    allow_admin,
+                                    admin_only,
+                                    timeout,
+                                    max_body,
+                                    fwd_tls,
+                                ),
+                            )
+                            .await;
+                        }
+                        return;
+                    }
                     let _ = time::timeout(
                         timeout,
-                        handle_http_conn(stream, tx, allow_admin, admin_only, timeout, max_body),
+                        handle_http_conn(
+                            stream,
+                            tx,
+                            allow_admin,
+                            admin_only,
+                            timeout,
+                            max_body,
+                            #[cfg(feature = "tls")]
+                            fwd_tls,
+                        ),
                     )
                     .await;
                 });
@@ -958,13 +1025,15 @@ async fn http_accept_loop(
     }
 }
 
-async fn handle_http_conn(
-    mut stream: TcpStream,
+#[allow(clippy::too_many_arguments)]
+async fn handle_http_conn<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
     ev_tx: mpsc::UnboundedSender<CoordinatorEvent>,
     allow_admin: bool,
     admin_only: bool,
     timeout: Duration,
     max_body: usize,
+    #[cfg(feature = "tls")] fwd_tls: Option<TokioTlsConfig>,
 ) -> io::Result<()> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 4096];
@@ -1108,8 +1177,17 @@ async fn handle_http_conn(
         AppOutcome::Forward {
             owner_http_addr, ..
         } => {
-            match forward_http_request(owner_http_addr, &method, &raw_path, &body, timeout, max_body)
-                .await
+            match forward_http_request(
+                owner_http_addr,
+                &method,
+                &raw_path,
+                &body,
+                timeout,
+                max_body,
+                #[cfg(feature = "tls")]
+                fwd_tls.as_ref(),
+            )
+            .await
             {
                 Ok((status, ct, resp_body)) => {
                     write_response(&mut stream, status, &ct, &resp_body).await?;
@@ -1136,32 +1214,67 @@ async fn forward_http_request(
     body: &[u8],
     timeout: Duration,
     max_body: usize,
+    #[cfg(feature = "tls")] fwd_tls: Option<&TokioTlsConfig>,
 ) -> Result<(&'static str, String, Vec<u8>), String> {
-    let url = format!("http://{owner_addr}{raw_path}");
+    #[cfg(feature = "tls")]
+    let scheme = if fwd_tls.is_some() { "https" } else { "http" };
+    #[cfg(not(feature = "tls"))]
+    let scheme = "http";
+    let url = format!("{scheme}://{owner_addr}{raw_path}");
     let parsed = ParsedUrl::parse(&url).map_err(|e| format!("{e}"))?;
     let headers = vec![(String::from("x-glommio-forwarded"), String::from("1"))];
     let head = encode_request_head(method, &parsed, &headers, body.len())
         .map_err(|e| format!("{e}"))?;
 
-    let mut tcp = time::timeout(timeout, TcpStream::connect(owner_addr))
+    let tcp = time::timeout(timeout, TcpStream::connect(owner_addr))
         .await
         .map_err(|_| String::from("connect timeout"))?
         .map_err(|e| format!("connect: {e}"))?;
     let _ = tcp.set_nodelay(true);
-    tcp.write_all(&head)
+
+    #[cfg(feature = "tls")]
+    if let Some(tls_cfg) = fwd_tls {
+        let connector = TlsConnector::from(Arc::clone(&tls_cfg.client_config));
+        let mut tls = time::timeout(
+            timeout,
+            connector.connect(tls_cfg.server_name.clone(), tcp),
+        )
+        .await
+        .map_err(|_| String::from("tls handshake timeout"))?
+        .map_err(|e| format!("tls handshake: {e}"))?;
+        return forward_over_stream(&mut tls, method, &head, body, max_body).await;
+    }
+
+    let mut tcp = tcp;
+    forward_over_stream(&mut tcp, method, &head, body, max_body).await
+}
+
+async fn forward_over_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    method: &str,
+    head: &[u8],
+    body: &[u8],
+    max_body: usize,
+) -> Result<(&'static str, String, Vec<u8>), String> {
+    stream
+        .write_all(head)
         .await
         .map_err(|e| format!("write head: {e}"))?;
     if !body.is_empty() {
-        tcp.write_all(body)
+        stream
+            .write_all(body)
             .await
             .map_err(|e| format!("write body: {e}"))?;
     }
-    tcp.flush().await.map_err(|e| format!("flush: {e}"))?;
+    stream.flush().await.map_err(|e| format!("flush: {e}"))?;
 
     let mut decoder = Http1ResponseDecoder::new(method, max_body);
     let mut tmp = [0u8; 4096];
     let wire = loop {
-        let n = tcp.read(&mut tmp).await.map_err(|e| format!("read: {e}"))?;
+        let n = stream
+            .read(&mut tmp)
+            .await
+            .map_err(|e| format!("read: {e}"))?;
         if n == 0 {
             break decoder.finish_eof().map_err(|e| format!("{e}"))?;
         }
@@ -1177,8 +1290,8 @@ async fn forward_http_request(
     Ok((status_line(wire.status), ct, wire.body))
 }
 
-async fn write_response(
-    stream: &mut TcpStream,
+async fn write_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     status: &str,
     content_type: &str,
     body: &[u8],

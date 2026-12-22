@@ -37,6 +37,380 @@ pub const DEFAULT_NUM_TABLETS: u32 = 16;
 pub const MAX_DISCOVERED_SEEDS: usize = 512;
 /// Default periodic refresh interval for [`SeedDiscovery`] polling.
 pub const DEFAULT_SEED_DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
+/// Default TTL for dynamic S3 membership manifest entries before considered stale.
+pub const DEFAULT_MEMBERSHIP_TTL: Duration = Duration::from_secs(30);
+/// Hard anti-OOM ceiling on any single decoded PEM/DER TLS material blob (`64 KiB`).
+pub const MAX_TLS_MATERIAL_BYTES: usize = 64 * 1024;
+
+/// Declarative control-plane transport mode parsed from config / IMDSv2 `user_data`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BootTransportMode {
+    /// Split UDP sockets for SWIM/Handoff and Raft (default private VPC mode).
+    #[default]
+    Udp,
+    /// Single-port plaintext TCP priority mux (zero UDP).
+    TcpMux,
+    /// Single-port TLS 1.3 mutual-TLS priority mux (zero UDP, passes `ZeroTrustMtls`).
+    MtlsMux,
+    /// Single-port QUIC v1 encrypted priority mux (passes `QuicMesh`).
+    QuicMux,
+}
+
+impl BootTransportMode {
+    /// Parses `transport=udp|tcp-mux|mtls-mux|quic-mux` from config or `user_data`.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "udp" => Some(Self::Udp),
+            "tcp" | "tcp-mux" | "mux" => Some(Self::TcpMux),
+            "mtls" | "mtls-mux" | "tls" | "tls-mux" => Some(Self::MtlsMux),
+            "quic" | "quic-mux" => Some(Self::QuicMux),
+            _ => None,
+        }
+    }
+}
+
+/// Declarative TLS / mTLS certificate and private-key material parsed from
+/// config or IMDSv2 `user_data`.
+///
+/// Private key bytes are strictly redacted from [`fmt::Debug`] output so secrets
+/// are never leaked into serial or structured logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TlsBootMaterial {
+    /// PEM or DER CA bundle authenticating cluster peers.
+    pub ca_bytes: Vec<u8>,
+    /// PEM or DER node certificate chain (leaf first).
+    pub cert_bytes: Vec<u8>,
+    /// PEM or DER node private key (redacted in `Debug`).
+    pub key_bytes: Vec<u8>,
+    /// Verified server DNS or IP SNI name used for outbound dials.
+    pub server_name: String,
+    /// Optional dedicated HTTPS/mTLS application listener port for encrypted VPC forwarding.
+    pub tls_app_port: Option<u16>,
+    /// When `true`, cross-node application forwarding uses `https://` with client auth.
+    pub encrypt_app_forwarding: bool,
+}
+
+impl fmt::Debug for TlsBootMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsBootMaterial")
+            .field("ca_bytes_len", &self.ca_bytes.len())
+            .field("cert_bytes_len", &self.cert_bytes.len())
+            .field("key_bytes_len", &self.key_bytes.len())
+            .field("key_bytes", &"<redacted>")
+            .field("server_name", &self.server_name)
+            .field("tls_app_port", &self.tls_app_port)
+            .field("encrypt_app_forwarding", &self.encrypt_app_forwarding)
+            .finish()
+    }
+}
+
+impl Default for TlsBootMaterial {
+    fn default() -> Self {
+        Self {
+            ca_bytes: Vec::new(),
+            cert_bytes: Vec::new(),
+            key_bytes: Vec::new(),
+            server_name: String::from("cluster.internal"),
+            tls_app_port: None,
+            encrypt_app_forwarding: false,
+        }
+    }
+}
+
+impl TlsBootMaterial {
+    /// Returns `true` when CA, node certificate, and private key bytes are all populated.
+    #[inline]
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        !self.ca_bytes.is_empty() && !self.cert_bytes.is_empty() && !self.key_bytes.is_empty()
+    }
+}
+
+/// Decodes standard RFC 4648 base64 (ignoring ASCII whitespace) up to `max_bytes`.
+#[must_use]
+pub fn decode_base64_bounded(input: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let mut quad = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            if qlen < 2 || qlen + pad >= 4 {
+                return None;
+            }
+            pad += 1;
+            if qlen + pad == 4 {
+                let needed = if pad == 1 { 2 } else { 1 };
+                if out.len().saturating_add(needed) > max_bytes {
+                    return None;
+                }
+                let n0 = quad[0];
+                let n1 = quad[1];
+                out.push((n0 << 2) | (n1 >> 4));
+                if pad == 1 {
+                    let n2 = quad[2];
+                    out.push((n1 << 4) | (n2 >> 2));
+                }
+                qlen = 0;
+                pad = 0;
+            }
+            continue;
+        }
+        if pad > 0 {
+            return None;
+        }
+        let v = val(b)?;
+        quad[qlen] = v;
+        qlen += 1;
+        if qlen == 4 {
+            if out.len().saturating_add(3) > max_bytes {
+                return None;
+            }
+            out.push((quad[0] << 2) | (quad[1] >> 4));
+            out.push((quad[1] << 4) | (quad[2] >> 2));
+            out.push((quad[2] << 6) | quad[3]);
+            qlen = 0;
+        }
+    }
+    if pad > 0 || qlen == 1 {
+        return None;
+    }
+    if qlen == 2 {
+        if out.len().saturating_add(1) > max_bytes {
+            return None;
+        }
+        out.push((quad[0] << 2) | (quad[1] >> 4));
+    } else if qlen == 3 {
+        if out.len().saturating_add(2) > max_bytes {
+            return None;
+        }
+        out.push((quad[0] << 2) | (quad[1] >> 4));
+        out.push((quad[1] << 4) | (quad[2] >> 2));
+    }
+    Some(out)
+}
+
+/// Dynamic cluster membership record persisted in S3 (or any object store) for
+/// zero-hardcoded-IP Auto Scaling Group peer discovery across all runtimes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MembershipManifestEntry {
+    /// Cluster node ID.
+    pub node_id: u32,
+    /// Monotonic node boot epoch.
+    pub node_epoch: u64,
+    /// Availability zone / rack label.
+    pub az: String,
+    /// Primary control socket address (SWIM UDP or 1-port Mux/QUIC TCP/UDP, IPv4 or IPv6).
+    pub control_addr: SocketAddr,
+    /// Application HTTP/HTTPS data-plane socket address.
+    pub app_addr: SocketAddr,
+    /// Last heartbeat timestamp in UTC Unix seconds.
+    pub updated_unix_secs: u64,
+}
+
+/// Returns the S3 prefix holding dynamic membership manifest records for `cluster_name`.
+///
+/// Defaults to `clusters/<cluster>/discovery/peers/`, matching the least-privilege
+/// `clusters/<cluster>/*` IAM policy prefix without widening bucket permissions.
+#[must_use]
+pub fn membership_prefix(cluster_name: &str, custom_prefix: Option<&str>) -> String {
+    if let Some(p) = custom_prefix {
+        let trimmed = p.trim().trim_matches('/');
+        if !trimmed.is_empty() {
+            return alloc::format!("{trimmed}/");
+        }
+    }
+    let clean = cluster_name.trim().trim_matches('/');
+    if clean.is_empty() {
+        String::from("clusters/default/discovery/peers/")
+    } else {
+        alloc::format!("clusters/{clean}/discovery/peers/")
+    }
+}
+
+/// Returns the S3 object key for `node_id`'s membership manifest record.
+#[must_use]
+pub fn membership_object_key(
+    cluster_name: &str,
+    custom_prefix: Option<&str>,
+    node_id: u32,
+) -> String {
+    let prefix = membership_prefix(cluster_name, custom_prefix);
+    alloc::format!("{prefix}node-{node_id:010}.txt")
+}
+
+/// Returns the S3 object key used for atomic `If-None-Match: *` first-cluster
+/// bootstrap voter election in elastic Auto Scaling Groups.
+#[must_use]
+pub fn bootstrap_lock_key(cluster_name: &str, custom_prefix: Option<&str>) -> String {
+    if let Some(p) = custom_prefix {
+        let trimmed = p.trim().trim_matches('/');
+        if !trimmed.is_empty() {
+            return alloc::format!("{trimmed}/bootstrap.lock");
+        }
+    }
+    let clean = cluster_name.trim().trim_matches('/');
+    if clean.is_empty() {
+        String::from("clusters/default/discovery/bootstrap.lock")
+    } else {
+        alloc::format!("clusters/{clean}/discovery/bootstrap.lock")
+    }
+}
+
+/// Encodes a [`MembershipManifestEntry`] into a deterministic ASCII `key=value` record.
+#[must_use]
+pub fn encode_membership_entry(entry: &MembershipManifestEntry) -> Vec<u8> {
+    let az_clean: String = entry
+        .az
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .take(64)
+        .collect();
+    alloc::format!(
+        "v=1\nnode_id={}\nnode_epoch={}\naz={}\ncontrol_addr={}\napp_addr={}\nupdated_unix_secs={}\n",
+        entry.node_id,
+        entry.node_epoch,
+        az_clean,
+        entry.control_addr,
+        entry.app_addr,
+        entry.updated_unix_secs
+    )
+    .into_bytes()
+}
+
+/// Decodes a [`MembershipManifestEntry`] written by [`encode_membership_entry`].
+#[must_use]
+pub fn decode_membership_entry(raw: &[u8]) -> Option<MembershipManifestEntry> {
+    if raw.len() > 4096 {
+        return None;
+    }
+    let text = core::str::from_utf8(raw).ok()?;
+    let mut node_id: Option<u32> = None;
+    let mut node_epoch: Option<u64> = None;
+    let mut az = String::new();
+    let mut control_addr: Option<SocketAddr> = None;
+    let mut app_addr: Option<SocketAddr> = None;
+    let mut updated_unix_secs: Option<u64> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "node_id" => node_id = v.trim().parse::<u32>().ok().filter(|&n| n > 0),
+            "node_epoch" => node_epoch = v.trim().parse::<u64>().ok(),
+            "az" => az = String::from(v.trim()),
+            "control_addr" => control_addr = v.trim().parse::<SocketAddr>().ok(),
+            "app_addr" => app_addr = v.trim().parse::<SocketAddr>().ok(),
+            "updated_unix_secs" => updated_unix_secs = v.trim().parse::<u64>().ok(),
+            _ => {}
+        }
+    }
+    Some(MembershipManifestEntry {
+        node_id: node_id?,
+        node_epoch: node_epoch.unwrap_or(1).max(1),
+        az,
+        control_addr: control_addr?,
+        app_addr: app_addr?,
+        updated_unix_secs: updated_unix_secs?,
+    })
+}
+
+/// Encodes an atomic bootstrap lock payload identifying the winning initial Raft
+/// voter set (`voters` must be non-empty) and primary bootstrapper contact.
+#[must_use]
+pub fn encode_bootstrap_record(voters: &[u32], control_addr: SocketAddr) -> Vec<u8> {
+    let mut csv = String::new();
+    for (idx, id) in voters.iter().enumerate() {
+        if idx > 0 {
+            csv.push(',');
+        }
+        let _ = core::fmt::write(&mut csv, format_args!("{id}"));
+    }
+    alloc::format!("v=1\ninitial_voters={csv}\ncontrol_addr={control_addr}\n").into_bytes()
+}
+
+/// Decodes a bootstrap lock payload produced by [`encode_bootstrap_record`],
+/// returning `(initial_voters, bootstrap_control_addr)`.
+#[must_use]
+pub fn decode_bootstrap_record(raw: &[u8]) -> Option<(Vec<u32>, SocketAddr)> {
+    if raw.len() > 2048 {
+        return None;
+    }
+    let text = core::str::from_utf8(raw).ok()?;
+    let mut voters: Vec<u32> = Vec::new();
+    let mut control_addr: Option<SocketAddr> = None;
+    for line in text.lines() {
+        let Some((k, v)) = line.trim().split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "initial_voters" | "bootstrap_node_id" => {
+                voters.clear();
+                for tok in v.split(',') {
+                    if let Ok(n) = tok.trim().parse::<u32>()
+                        && n > 0
+                        && !voters.contains(&n)
+                    {
+                        voters.push(n);
+                    }
+                }
+                voters.sort_unstable();
+            }
+            "control_addr" => control_addr = v.trim().parse::<SocketAddr>().ok(),
+            _ => {}
+        }
+    }
+    if voters.is_empty() {
+        return None;
+    }
+    Some((voters, control_addr?))
+}
+
+/// Filters fresh, non-self [`MembershipManifestEntry`] records into deduplicated
+/// [`SeedPeer`]s bounded by [`MAX_DISCOVERED_SEEDS`].
+#[must_use]
+pub fn filter_live_seed_peers(
+    entries: &[MembershipManifestEntry],
+    self_node_id: u32,
+    now_unix_secs: u64,
+    ttl_secs: u64,
+) -> Vec<SeedPeer> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for entry in entries {
+        if entry.node_id == self_node_id {
+            continue;
+        }
+        if ttl_secs > 0 && now_unix_secs.saturating_sub(entry.updated_unix_secs) > ttl_secs {
+            continue;
+        }
+        if seen.insert((entry.node_id, entry.control_addr)) {
+            out.push(SeedPeer {
+                node_id: entry.node_id,
+                swim_addr: entry.control_addr,
+            });
+            if out.len() >= MAX_DISCOVERED_SEEDS {
+                break;
+            }
+        }
+    }
+    out
+}
 
 /// Error returned by [`SeedDiscovery::discover`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -272,6 +646,18 @@ pub struct ClusterBootConfig {
     pub s3_static_access_key: Option<String>,
     /// Optional static S3 secret key (used only when IMDSv2 IAM role is not present).
     pub s3_static_secret_key: Option<String>,
+    /// Declarative control-plane transport mode (`Udp`, `TcpMux`, `MtlsMux`, `QuicMux`).
+    pub transport_mode: BootTransportMode,
+    /// Optional declarative TLS / mTLS certificate and key material.
+    pub tls: Option<TlsBootMaterial>,
+    /// Optional S3 prefix enabling dynamic S3 membership manifest discovery.
+    pub discovery_s3_prefix: Option<String>,
+    /// Freshness TTL for dynamic S3 membership manifest entries (default `30s`).
+    pub discovery_ttl: Duration,
+    /// Minimum peers expected before claiming the cold-boot S3 `bootstrap.lock`
+    /// (`0` disables cold-boot barrier; `>= 1` waits for `bootstrap_expect` peers
+    /// or an existing `bootstrap.lock` before starting Raft).
+    pub bootstrap_expect: u32,
 }
 
 impl Default for ClusterBootConfig {
@@ -300,6 +686,11 @@ impl Default for ClusterBootConfig {
             s3_path_style: true,
             s3_static_access_key: None,
             s3_static_secret_key: None,
+            transport_mode: BootTransportMode::Udp,
+            tls: None,
+            discovery_s3_prefix: None,
+            discovery_ttl: DEFAULT_MEMBERSHIP_TTL,
+            bootstrap_expect: 0,
         }
     }
 }
@@ -603,6 +994,72 @@ impl ClusterBootConfig {
                 "s3_static_sk" if !val.is_empty() => {
                     cfg.s3_static_secret_key = Some(String::from(val));
                 }
+                "transport" | "transport_mode" => {
+                    if let Some(m) = BootTransportMode::parse(val) {
+                        cfg.transport_mode = m;
+                    }
+                }
+                "tls_ca_b64" => {
+                    if let Some(bytes) = decode_base64_bounded(val, MAX_TLS_MATERIAL_BYTES) {
+                        cfg.tls.get_or_insert_with(TlsBootMaterial::default).ca_bytes = bytes;
+                    }
+                }
+                "tls_cert_b64" => {
+                    if let Some(bytes) = decode_base64_bounded(val, MAX_TLS_MATERIAL_BYTES) {
+                        cfg.tls.get_or_insert_with(TlsBootMaterial::default).cert_bytes = bytes;
+                    }
+                }
+                "tls_key_b64" => {
+                    if let Some(bytes) = decode_base64_bounded(val, MAX_TLS_MATERIAL_BYTES) {
+                        cfg.tls.get_or_insert_with(TlsBootMaterial::default).key_bytes = bytes;
+                    }
+                }
+                "tls_server_name" if !val.is_empty() => {
+                    cfg.tls
+                        .get_or_insert_with(TlsBootMaterial::default)
+                        .server_name = String::from(val);
+                }
+                "tls_app_port" => {
+                    if let Ok(p) = val.parse::<u16>()
+                        && p > 0
+                    {
+                        cfg.tls
+                            .get_or_insert_with(TlsBootMaterial::default)
+                            .tls_app_port = Some(p);
+                    }
+                }
+                "tls_forward" => {
+                    cfg.tls
+                        .get_or_insert_with(TlsBootMaterial::default)
+                        .encrypt_app_forwarding = matches!(val, "1" | "true" | "yes" | "TRUE");
+                }
+                "discovery_s3_prefix" if !val.is_empty() => {
+                    cfg.discovery_s3_prefix = Some(String::from(val));
+                }
+                "discovery_mode" if val == "s3-manifest" || val == "s3" => {
+                    if cfg.discovery_s3_prefix.is_none() {
+                        cfg.discovery_s3_prefix = Some(String::new());
+                    }
+                }
+                "s3_discovery" => {
+                    if matches!(val, "1" | "true" | "yes" | "TRUE")
+                        && cfg.discovery_s3_prefix.is_none()
+                    {
+                        cfg.discovery_s3_prefix = Some(String::new());
+                    }
+                }
+                "bootstrap_expect" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.bootstrap_expect = n;
+                    }
+                }
+                "discovery_ttl_ms" => {
+                    if let Ok(ms) = val.parse::<u64>()
+                        && ms >= 1_000
+                    {
+                        cfg.discovery_ttl = Duration::from_millis(ms);
+                    }
+                }
                 _ => {}
             }
         }
@@ -649,8 +1106,8 @@ impl ClusterBootConfig {
 
 fn default_node_id_for_ip(ip: IpAddr) -> u32 {
     match ip {
-        IpAddr::V4(v4) => u32::from(v4.octets()[3]).max(1),
-        IpAddr::V6(v6) => u32::from(v6.octets()[15]).max(1),
+        IpAddr::V4(v4) => u32::from_be_bytes(v4.octets()).max(1),
+        IpAddr::V6(v6) => journal_core::crc32c(&v6.octets()).max(1),
     }
 }
 

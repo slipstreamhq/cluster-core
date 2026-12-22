@@ -741,3 +741,136 @@ fn zone_pinned_placement_moves_tablets_into_allowed_zones() {
     assert!(leader_cp.is_leader());
     let _ = TopologyCommand::<NodeId>::Noop;
 }
+
+#[test]
+fn boot_config_tls_redaction_base64_and_dynamic_s3_discovery_codecs() {
+    use cluster_core::{
+        BootTransportMode, ControlAction, IpCidr, MembershipManifestEntry, bootstrap_lock_key,
+        decode_base64_bounded, decode_bootstrap_record, decode_membership_entry,
+        encode_bootstrap_record, encode_membership_entry, filter_live_seed_peers,
+        membership_object_key, membership_prefix,
+    };
+
+    // Base64 decoding (standard + whitespace + padding + rejection of invalid/oversized)
+    assert_eq!(decode_base64_bounded("aGVsbG8=", 32).as_deref(), Some(b"hello".as_slice()));
+    assert_eq!(decode_base64_bounded("YWI=\n", 32).as_deref(), Some(b"ab".as_slice()));
+    assert_eq!(decode_base64_bounded("YQ==", 32).as_deref(), Some(b"a".as_slice()));
+    assert_eq!(decode_base64_bounded("aGVsbG8=", 4), None);
+    assert_eq!(decode_base64_bounded("!!!bad!!!", 32), None);
+
+    let raw = "\
+cluster=prod-pay
+policy_profile=zero-trust-mtls
+transport=quic-mux
+tls_ca_b64=Q0EtQllURVM=
+tls_cert_b64=Q0VSVC1CWVRFUw==
+tls_key_b64=U0VDUkVULUtFWQ==
+tls_server_name=pay.internal
+tls_app_port=8443
+tls_forward=true
+s3_discovery=true
+bootstrap_expect=3
+discovery_ttl_ms=45000
+";
+    let cfg = ClusterBootConfig::parse_user_data(raw);
+    assert_eq!(cfg.transport_mode, BootTransportMode::QuicMux);
+    assert_eq!(cfg.bootstrap_expect, 3);
+    assert_eq!(cfg.discovery_ttl, Duration::from_secs(45));
+    assert!(cfg.discovery_s3_prefix.is_some());
+    let tls = cfg.tls.as_ref().expect("tls boot material");
+    assert!(tls.is_complete());
+    assert_eq!(tls.ca_bytes, b"CA-BYTES");
+    assert_eq!(tls.cert_bytes, b"CERT-BYTES");
+    assert_eq!(tls.key_bytes, b"SECRET-KEY");
+    assert_eq!(tls.server_name, "pay.internal");
+    assert_eq!(tls.tls_app_port, Some(8443));
+    assert!(tls.encrypt_app_forwarding);
+    let dbg = format!("{tls:?}");
+    assert!(dbg.contains("<redacted>"), "private key must be redacted: {dbg}");
+    assert!(!dbg.contains("SECRET-KEY"), "private key leaked in Debug: {dbg}");
+
+    // 3-AZ VPC NodeId collision freedom (same last octet across different AZ subnets)
+    let id_a = cfg.resolve_node_id(IpAddr::V4(Ipv4Addr::new(10, 42, 10, 5)));
+    let id_b = cfg.resolve_node_id(IpAddr::V4(Ipv4Addr::new(10, 42, 11, 5)));
+    let id_c = cfg.resolve_node_id(IpAddr::V4(Ipv4Addr::new(10, 42, 12, 5)));
+    assert_ne!(id_a, id_b);
+    assert_ne!(id_b, id_c);
+    assert_ne!(id_a, id_c);
+
+    // S3 membership manifest + atomic bootstrap lock keys & codecs
+    assert_eq!(
+        membership_prefix("prod-pay", None),
+        "clusters/prod-pay/discovery/peers/"
+    );
+    assert_eq!(
+        membership_object_key("prod-pay", None, 42),
+        "clusters/prod-pay/discovery/peers/node-0000000042.txt"
+    );
+    assert_eq!(
+        bootstrap_lock_key("prod-pay", None),
+        "clusters/prod-pay/discovery/bootstrap.lock"
+    );
+
+    let entry1 = MembershipManifestEntry {
+        node_id: 11,
+        node_epoch: 5,
+        az: String::from("eu-north-1a"),
+        control_addr: SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 7948),
+        app_addr: SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 8443),
+        updated_unix_secs: 1_766_000_100,
+    };
+    let entry_stale = MembershipManifestEntry {
+        node_id: 12,
+        node_epoch: 1,
+        az: String::from("eu-north-1b"),
+        control_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 42, 11, 5)), 7948),
+        app_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 42, 11, 5)), 8080),
+        updated_unix_secs: 1_766_000_000,
+    };
+    let round = decode_membership_entry(&encode_membership_entry(&entry1)).expect("decode entry");
+    assert_eq!(round, entry1);
+
+    let live = filter_live_seed_peers(&[entry1.clone(), entry_stale], 99, 1_766_000_110, 30);
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].node_id, 11);
+    assert_eq!(live[0].swim_addr, entry1.control_addr);
+
+    let boot_wire = encode_bootstrap_record(&[3, 1, 2], entry1.control_addr);
+    let (voters, addr) = decode_bootstrap_record(&boot_wire).expect("decode bootstrap");
+    assert_eq!(voters, vec![1, 2, 3]);
+    assert_eq!(addr, entry1.control_addr);
+
+    // Dynamic seed ingestion respects fail-closed CIDR allowlists and emits SWIM Ping
+    let mut boot = ClusterBootConfig {
+        node_id: Some(1),
+        mux_port: Some(7948),
+        ..Default::default()
+    };
+    boot.policy.security.allowed_peer_cidrs = vec![IpCidr::parse("10.42.0.0/16").unwrap()];
+    let mut cp = ClusterControlPlane::new(
+        boot,
+        IpAddr::V4(Ipv4Addr::new(10, 42, 10, 1)),
+        NodeEpoch(1),
+        None,
+        1_000,
+    );
+    let actions = cp.ingest_discovered_seeds(
+        &[
+            SeedPeer {
+                node_id: 2,
+                swim_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 42, 11, 2)), 7948),
+            },
+            SeedPeer {
+                node_id: 3,
+                swim_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 9)), 7948),
+            },
+        ],
+        2_000,
+    );
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, ControlAction::SendControl(e) if e.to_node == Some(NodeId(2)))));
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, ControlAction::PolicyRejected { .. })));
+}

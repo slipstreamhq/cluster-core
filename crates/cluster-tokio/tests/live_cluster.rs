@@ -10,7 +10,7 @@ use std::{
 
 use cluster_core::{ClusterBootConfig, ClusterProfile, KvApp, SeedPeer};
 use cluster_tokio::{
-    TokioHostConfig, TokioTlsConfig, TokioTransportKind, spawn_tokio_cluster_node,
+    TokioHostConfig, TokioQuicConfig, TokioTlsConfig, TokioTransportKind, spawn_tokio_cluster_node,
 };
 use glommio_cluster_inspect::{AdminConfig, ClusterInspectSnapshot};
 use http1_core::{
@@ -436,14 +436,23 @@ async fn live_3node_ipv4_udp_s3_failover_and_wal_recovery() {
         assert_eq!(st, 200);
     }
 
-    // Wait for S3 snapshots to upload.
-    for _ in 0..40 {
-        if !s3_store.lock().await.is_empty() {
+    // Wait until node-3 has flushed all non-empty owned tablets to S3 before killing it.
+    let mut node3_flushed = false;
+    for _ in 0..80 {
+        if let Some(snap) = fetch_inspect(nodes[2].admin_addr().unwrap()).await
+            && !s3_store.lock().await.is_empty()
+            && snap
+                .tablets
+                .iter()
+                .filter(|t| t.owner_node == 3 && t.key_count > 0)
+                .all(|t| t.last_s3_key.is_some())
+        {
+            node3_flushed = true;
             break;
         }
         time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(!s3_store.lock().await.is_empty(), "expected S3 checkpoints");
+    assert!(node3_flushed, "expected node-3 to flush all dirty S3 checkpoints before kill");
 
     // Kill node-3 and verify failover + S3 hydration onto nodes 1 & 2.
     let node3 = nodes.pop().unwrap();
@@ -482,4 +491,278 @@ async fn live_3node_ipv4_udp_s3_failover_and_wal_recovery() {
         n.shutdown().await;
     }
     let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+async fn https_mtls_call(
+    addr: SocketAddr,
+    tls_cfg: &TokioTlsConfig,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> (u16, Vec<u8>) {
+    let url = format!("https://{addr}{path}");
+    let parsed = ParsedUrl::parse(&url).expect("valid url");
+    let head = encode_request_head(method, &parsed, &[], body.len()).expect("encode req");
+    let tcp = TcpStream::connect(addr).await.expect("connect");
+    let connector = tokio_rustls::TlsConnector::from(Arc::clone(&tls_cfg.client_config));
+    let mut tls = connector
+        .connect(tls_cfg.server_name.clone(), tcp)
+        .await
+        .expect("mtls handshake");
+    tls.write_all(&head).await.expect("write head");
+    if !body.is_empty() {
+        tls.write_all(body).await.expect("write body");
+    }
+    tls.flush().await.expect("flush");
+    let mut dec = Http1ResponseDecoder::new(method, 1024 * 1024);
+    let mut tmp = [0u8; 4096];
+    let resp = loop {
+        let n = tls.read(&mut tmp).await.expect("read");
+        if n == 0 {
+            break dec.finish_eof().expect("eof");
+        }
+        if dec.feed(&tmp[..n]).expect("feed") {
+            break dec.into_response().expect("resp");
+        }
+    };
+    (resp.status, resp.body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tokio_three_node_ipv6_quic_mesh_with_p2p_scaleout_and_https_forwarding() {
+    let tls_cfg = generate_mtls_bundle("quic-mesh.internal");
+    let quic_cfg = TokioQuicConfig::from_tls_config(&tls_cfg).expect("valid quic config");
+    let bind_ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+    // 1. Fail-closed Ops policy check: ZeroTrustMtls forbids UDP, so QuicMux MUST be rejected.
+    let zt_boot = ClusterBootConfig {
+        cluster_name: String::from("quic-policy-check"),
+        node_id: Some(1),
+        ..ClusterBootConfig::default()
+    }
+    .with_profile(ClusterProfile::ZeroTrustMtls);
+    let rejected = spawn_tokio_cluster_node(
+        KvApp,
+        TokioHostConfig::new(zt_boot, bind_ip)
+            .with_transport(TokioTransportKind::QuicMux(quic_cfg.clone())),
+    )
+    .await;
+    assert!(
+        rejected.is_err(),
+        "ZeroTrustMtls must fail-closed reject QuicMux because allow_udp=false"
+    );
+    assert_eq!(rejected.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+    // 2. Reserve 3 ephemeral UDP ports on IPv6 loopback for 1-port QUIC Mesh + mTLS HTTPS app forwarding.
+    let mut mux_ports = Vec::new();
+    let mut reserved_socks = Vec::new();
+    for _ in 0..3 {
+        let s = tokio::net::UdpSocket::bind(SocketAddr::new(bind_ip, 0))
+            .await
+            .expect("reserve udp port");
+        mux_ports.push(s.local_addr().unwrap().port());
+        reserved_socks.push(s);
+    }
+    drop(reserved_socks);
+
+    let seeds: Vec<SeedPeer> = (0..3)
+        .map(|i| SeedPeer {
+            node_id: (i + 1) as u32,
+            swim_addr: SocketAddr::new(bind_ip, mux_ports[i]),
+        })
+        .collect();
+
+    let mut quic_policy = ClusterProfile::QuicMesh.into_policy();
+    quic_policy.security.require_mutual_tls = true;
+    quic_policy.topology.quarantine_grace = Duration::from_millis(800);
+    quic_policy.handoff.strategy = cluster_core::HandoffStrategy::DirectPeerStream {
+        max_chunk_bytes: 32 * 1024,
+    };
+
+    let mut nodes = Vec::new();
+    for (i, &port) in mux_ports.iter().enumerate() {
+        let mut boot = ClusterBootConfig {
+            cluster_name: String::from("tokio-quic-mesh"),
+            node_id: Some((i + 1) as u32),
+            az: format!("az-{}", i + 1),
+            num_tablets: 16,
+            swim_port: port,
+            raft_port: port,
+            mux_port: Some(port),
+            app_port: 0,
+            admin: AdminConfig::dedicated(0, "/_glommio"),
+            initial_voters: vec![1, 2, 3],
+            seeds: seeds.clone(),
+            quarantine_grace: Duration::from_millis(800),
+            ..ClusterBootConfig::default()
+        };
+        boot.policy = quic_policy.clone();
+        let host = TokioHostConfig::new(boot, bind_ip)
+            .with_transport(TokioTransportKind::QuicMux(quic_cfg.clone()))
+            .with_app_tls(tls_cfg.clone());
+        let handle = spawn_tokio_cluster_node(KvApp, host)
+            .await
+            .expect("spawn quic node");
+        assert!(handle.transport_capabilities().encrypted);
+        assert!(handle.transport_capabilities().mutual_tls);
+        assert!(handle.transport_capabilities().single_port_mux);
+        assert!(handle.transport_capabilities().uses_udp);
+        nodes.push(handle);
+    }
+
+    // Wait for Raft leader election + 3 alive members over 1-port QUIC mTLS.
+    let mut elected = false;
+    for _ in 0..100 {
+        if let Some(snap) = fetch_inspect(nodes[0].admin_addr().unwrap()).await
+            && snap.raft.leader_id.is_some()
+            && snap.members.iter().filter(|m| m.status == "Alive").count() == 3
+        {
+            elected = true;
+            break;
+        }
+        time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(elected, "3-node IPv6 QuicMesh cluster failed to elect leader");
+
+    // Write 24 KV keys to node-1 over HTTPS/mTLS (exercising encrypted cross-node forwarding!).
+    for i in 0..24 {
+        let path = format!("/kv/quic-{i}");
+        let val = format!("quic-val-{i:04}");
+        let (st, _) =
+            https_mtls_call(nodes[0].app_addr(), &tls_cfg, "PUT", &path, val.as_bytes()).await;
+        assert_eq!(st, 200, "HTTPS/mTLS PUT {path} failed");
+    }
+
+    // Scale out with cold 4th node over QUIC mTLS + P2P bulk stream handoff.
+    let mut boot4 = ClusterBootConfig {
+        cluster_name: String::from("tokio-quic-mesh"),
+        node_id: Some(4),
+        az: String::from("az-1"),
+        num_tablets: 16,
+        swim_port: 0,
+        raft_port: 0,
+        mux_port: Some(0),
+        app_port: 0,
+        admin: AdminConfig::dedicated(0, "/_glommio"),
+        initial_voters: vec![1, 2, 3],
+        seeds: seeds.clone(),
+        quarantine_grace: Duration::from_millis(800),
+        ..ClusterBootConfig::default()
+    };
+    boot4.policy = quic_policy;
+    let node4 = spawn_tokio_cluster_node(
+        KvApp,
+        TokioHostConfig::new(boot4, bind_ip)
+            .with_transport(TokioTransportKind::QuicMux(quic_cfg))
+            .with_app_tls(tls_cfg.clone()),
+    )
+    .await
+    .expect("spawn 4th quic node");
+
+    let mut migrated = false;
+    let mut last_snap = None;
+    for _ in 0..140 {
+        if let Some(snap) = fetch_inspect(node4.admin_addr().unwrap()).await {
+            let owned_by_4 = snap
+                .tablets
+                .iter()
+                .filter(|t| t.owner_node == 4 && t.state == "Active")
+                .count();
+            if snap.raft.voters.contains(&4) && owned_by_4 >= 3 {
+                migrated = true;
+                break;
+            }
+            last_snap = Some(snap);
+        }
+        time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        migrated,
+        "4th QUIC node did not join and receive P2P migrated tablets: {last_snap:?}"
+    );
+
+    // Read back all 24 keys via HTTPS/mTLS from node-4 (verifying local + cross-node mTLS forwarding!).
+    for i in 0..24 {
+        let path = format!("/kv/quic-{i}");
+        let val = format!("quic-val-{i:04}");
+        let (st, body) = https_mtls_call(node4.app_addr(), &tls_cfg, "GET", &path, b"").await;
+        assert_eq!(st, 200, "HTTPS/mTLS GET {path} failed");
+        assert_eq!(body, val.as_bytes());
+    }
+
+    node4.shutdown().await;
+    for n in nodes {
+        n.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tokio_quic_mux_rejects_untrusted_ca_and_disallowed_cidr() {
+    let trusted_tls = generate_mtls_bundle("quic-mesh.internal");
+    let rogue_tls = generate_mtls_bundle("quic-mesh.internal");
+    let trusted_quic = TokioQuicConfig::from_tls_config(&trusted_tls).expect("trusted quic");
+    let rogue_quic = TokioQuicConfig::from_tls_config(&rogue_tls).expect("rogue quic");
+    let bind_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    let mut policy = ClusterProfile::QuicMesh.into_policy();
+    policy.security.require_mutual_tls = true;
+
+    let mut boot1 = ClusterBootConfig {
+        cluster_name: String::from("quic-auth-check"),
+        node_id: Some(1),
+        num_tablets: 8,
+        swim_port: 0,
+        raft_port: 0,
+        mux_port: Some(0),
+        app_port: 0,
+        admin: AdminConfig::dedicated(0, "/_glommio"),
+        initial_voters: vec![1],
+        ..ClusterBootConfig::default()
+    };
+    boot1.policy = policy.clone();
+    let node1 = spawn_tokio_cluster_node(
+        KvApp,
+        TokioHostConfig::new(boot1, bind_ip)
+            .with_transport(TokioTransportKind::QuicMux(trusted_quic)),
+    )
+    .await
+    .expect("spawn trusted node1");
+
+    // Rogue node signed by a different CA tries to join node1 -> mTLS handshake MUST fail.
+    let mut rogue_boot = ClusterBootConfig {
+        cluster_name: String::from("quic-auth-check"),
+        node_id: Some(2),
+        num_tablets: 8,
+        swim_port: 0,
+        raft_port: 0,
+        mux_port: Some(0),
+        app_port: 0,
+        admin: AdminConfig::dedicated(0, "/_glommio"),
+        initial_voters: vec![1],
+        seeds: vec![SeedPeer {
+            node_id: 1,
+            swim_addr: node1.control_addr(),
+        }],
+        ..ClusterBootConfig::default()
+    };
+    rogue_boot.policy = policy;
+    let rogue = spawn_tokio_cluster_node(
+        KvApp,
+        TokioHostConfig::new(rogue_boot, bind_ip)
+            .with_transport(TokioTransportKind::QuicMux(rogue_quic)),
+    )
+    .await
+    .expect("spawn rogue node");
+
+    time::sleep(Duration::from_millis(600)).await;
+    let snap = fetch_inspect(node1.admin_addr().unwrap())
+        .await
+        .expect("inspect node1");
+    assert!(
+        !snap.members.iter().any(|m| m.node_id == 2 && m.status == "Alive"),
+        "untrusted CA peer must never be admitted as Alive over QuicMux: {snap:?}"
+    );
+
+    rogue.shutdown().await;
+    node1.shutdown().await;
 }

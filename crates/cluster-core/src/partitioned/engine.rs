@@ -1,0 +1,1192 @@
+//! Thin partitioned-application cluster engine ([`ClusterEngine<P>`]) built
+//! directly over the unified transport-agnostic [`ClusterControlPlane`],
+//! [`TabletStore<P>`], multi-core [`crate::partitioned::LocalShardEngine`], and selectable
+//! handoff strategies (`S3Checkpoint`, `DirectPeerStream`, `StatelessFence`, `Hybrid`).
+
+use alloc::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    format,
+    string::String,
+    vec::Vec,
+};
+use core::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+};
+
+use glommio_cluster_inspect::{
+    AdminRoute, ClusterInspectSnapshot, S3ActivityInspect, TabletInspect,
+    format_prometheus_metrics,
+};
+use tablet_topology::{NodeEpoch, NodeId, RouteEpoch};
+
+use crate::{
+    control::{ClusterControlPlane, ControlAction, NodeRuntimeInfo},
+    discovery::ClusterBootConfig,
+    handoff::{HandoffArtifact, HandoffSource, TabletLifecycleAction},
+    partitioned::{
+        app::{AppContext, AppOutcome, AppRequest, KvApp, PartitionedApp},
+        shard::{RemoteShardTabletMeta, ShardTopologySnapshot},
+        tablet_store::{
+            KvPartition, PartitionState, TabletStore, tablet_snapshot_key, tablet_snapshot_prefix,
+        },
+    },
+    peer::{EndpointRole, PeerCapabilities},
+    policy::{ClusterPolicy, HandoffStrategy, SharedPolicyHook},
+    transport::{ControlChannel, ControlEnvelope},
+};
+
+const MAX_RECENT_S3_OPS: usize = 64;
+
+/// Side-effect emitted by [`ClusterEngine`] for the transport, WAL, S3, and
+/// sibling RSS shard drivers to execute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClusterAction {
+    /// Transmit an encoded SWIM control envelope to `to`.
+    SendSwimUdp {
+        /// Destination peer SWIM/control address.
+        to: SocketAddr,
+        /// Encoded SWIM payload bytes.
+        payload: Vec<u8>,
+    },
+    /// Transmit an encoded Raft / migration control envelope to `to`.
+    SendRaftUdp {
+        /// Destination peer Raft/control address.
+        to: SocketAddr,
+        /// Encoded Raft payload bytes.
+        payload: Vec<u8>,
+    },
+    /// Transmit a direct peer-to-peer chunked tablet handoff envelope to `to`.
+    SendHandoff {
+        /// Destination peer handoff/mux address.
+        to: SocketAddr,
+        /// Encoded [`crate::wire::HandoffWireMsg`] payload bytes.
+        payload: Vec<u8>,
+    },
+    /// Durably persist the serialized Raft `PersistentState` BEFORE sending Raft RPCs.
+    PersistRaftState {
+        /// Encoded CRC32C `PersistentState` bytes.
+        bytes: Vec<u8>,
+    },
+    /// Durably persist a virtual-tablet mutation frame onto local WAL.
+    PersistTabletWal {
+        /// Owning virtual tablet ID.
+        tablet_id: u32,
+        /// Monotonic tablet mutation sequence number.
+        lsn: u64,
+        /// Encoded mutation payload.
+        payload: Vec<u8>,
+    },
+    /// Upload a CRC32C `journal-core` tablet snapshot to S3.
+    S3PutTabletSnapshot {
+        /// Virtual tablet ID.
+        tablet_id: u32,
+        /// Ownership or drain fencing epoch.
+        epoch: u64,
+        /// Tablet LSN covered by this snapshot.
+        lsn: u64,
+        /// Target S3 object key.
+        key: String,
+        /// Complete CRC32C-framed snapshot bytes.
+        bytes: Vec<u8>,
+        /// If `Some(drain_epoch)`, completing this PUT unblocks Phase 1 drain.
+        for_drain_epoch: Option<u64>,
+    },
+    /// Hydrate a newly assigned tablet from the latest S3 snapshot under `prefix`.
+    S3HydrateTablet {
+        /// Virtual tablet ID to hydrate.
+        tablet_id: u32,
+        /// Newly committed ownership epoch.
+        epoch: u64,
+        /// S3 key prefix.
+        prefix: String,
+    },
+    /// Request a CRC32C tablet snapshot from sibling RSS core `target_core` (`>= 1`).
+    RequestShardSnapshot {
+        /// Owning local core / RSS shard index (`>= 1`).
+        target_core: usize,
+        /// Virtual tablet ID.
+        tablet_id: u32,
+        /// Ownership or drain fencing epoch.
+        epoch: u64,
+        /// If `Some(drain_epoch)`, completing this snapshot unblocks Phase 1 drain.
+        for_drain_epoch: Option<u64>,
+    },
+    /// Install a hydrated snapshot (or empty completion) onto sibling RSS core `target_core`.
+    InstallShardSnapshot {
+        /// Owning local core / RSS shard index (`>= 1`).
+        target_core: usize,
+        /// Virtual tablet ID.
+        tablet_id: u32,
+        /// Raw CRC32C-framed `journal-core` snapshot bytes.
+        raw_snapshot: Option<Vec<u8>>,
+        /// Source S3 snapshot key, if any.
+        s3_key: Option<String>,
+        /// Normalized ETag of `s3_key`, if any.
+        s3_etag: Option<String>,
+    },
+    /// Notify sibling RSS core `target_core` that `tablet_id` was checkpointed through `lsn`.
+    MarkShardCheckpointed {
+        /// Owning local core / RSS shard index (`>= 1`).
+        target_core: usize,
+        /// Virtual tablet ID.
+        tablet_id: u32,
+        /// Tablet LSN covered by the completed checkpoint.
+        lsn: u64,
+        /// Uploaded S3 object key.
+        s3_key: Option<String>,
+        /// Normalized ETag returned by S3.
+        s3_etag: Option<String>,
+    },
+    /// Drop local state for `tablet_id` on sibling RSS core `target_core`.
+    DropShardTablet {
+        /// Previous local core / RSS shard index (`>= 1`).
+        target_core: usize,
+        /// Virtual tablet ID to drop.
+        tablet_id: u32,
+    },
+}
+
+impl ClusterAction {
+    /// Converts any outbound network control action (`SendSwimUdp`, `SendRaftUdp`,
+    /// `SendHandoff`) into a transport-agnostic [`ControlEnvelope`] so 1-port
+    /// multiplexed transports (`TCP Mux`, `mTLS Mux`, `QUIC`) can send all of
+    /// them uniformly.
+    pub fn into_control_envelope(self) -> Result<ControlEnvelope, Self> {
+        match self {
+            Self::SendSwimUdp { to, payload } => Ok(ControlEnvelope {
+                to_node: None,
+                to_addr: to,
+                channel: ControlChannel::Swim,
+                payload,
+            }),
+            Self::SendRaftUdp { to, payload } => Ok(ControlEnvelope {
+                to_node: None,
+                to_addr: to,
+                channel: ControlChannel::Raft,
+                payload,
+            }),
+            Self::SendHandoff { to, payload } => Ok(ControlEnvelope {
+                to_node: None,
+                to_addr: to,
+                channel: ControlChannel::Handoff,
+                payload,
+            }),
+            other => Err(other),
+        }
+    }
+}
+
+/// Outcome of handling an application data-plane HTTP request (`GET/PUT /kv/<key>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppHttpResponse {
+    /// HTTP status line token.
+    pub status: &'static str,
+    /// HTTP `Content-Type` header value.
+    pub content_type: &'static str,
+    /// Response body bytes.
+    pub body: Vec<u8>,
+    /// Actions emitted as a side effect.
+    pub actions: Vec<ClusterAction>,
+}
+
+/// Partitioned-app cluster engine composing [`ClusterControlPlane`] +
+/// [`TabletStore<P>`] + selectable S3 / P2P / Stateless handoff.
+pub struct ClusterEngine<P: PartitionState = KvPartition> {
+    control: ClusterControlPlane,
+    store: TabletStore<P>,
+    local_shards: usize,
+    remote_shard_meta: BTreeMap<u32, RemoteShardTabletMeta>,
+    s3_put_lsns: BTreeMap<u32, u64>,
+    s3_puts_in_flight: BTreeSet<u32>,
+    s3_hydrates_in_flight: BTreeSet<u32>,
+    pending_p2p_drains: BTreeMap<u32, (RouteEpoch, NodeId)>,
+    s3_ops: VecDeque<S3ActivityInspect>,
+    next_s3_seq: u64,
+}
+
+impl<P: PartitionState> fmt::Debug for ClusterEngine<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClusterEngine")
+            .field("control", &self.control)
+            .field("local_shards", &self.local_shards)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P: PartitionState> ClusterEngine<P> {
+    /// Initializes a [`ClusterEngine`] over a fresh [`ClusterControlPlane`].
+    #[must_use]
+    pub fn new(
+        config: ClusterBootConfig,
+        local_ip: IpAddr,
+        node_epoch: u64,
+        persisted_raft_bytes: Option<&[u8]>,
+        now_ns: u64,
+    ) -> Self {
+        let control = ClusterControlPlane::new(
+            config,
+            local_ip,
+            NodeEpoch(node_epoch.max(1)),
+            persisted_raft_bytes,
+            now_ns,
+        );
+        Self::from_control(control)
+    }
+
+    /// Initializes a [`ClusterEngine`] with explicit [`PeerCapabilities`] and
+    /// optional custom Ops [`SharedPolicyHook`].
+    #[must_use]
+    pub fn with_capabilities_and_hook(
+        config: ClusterBootConfig,
+        local_ip: IpAddr,
+        node_epoch: u64,
+        caps: PeerCapabilities,
+        policy_hook: Option<SharedPolicyHook>,
+        persisted_raft_bytes: Option<&[u8]>,
+        now_ns: u64,
+    ) -> Self {
+        let control = ClusterControlPlane::with_capabilities_and_hook(
+            config,
+            local_ip,
+            NodeEpoch(node_epoch.max(1)),
+            caps,
+            policy_hook,
+            persisted_raft_bytes,
+            now_ns,
+        );
+        Self::from_control(control)
+    }
+
+    /// Wraps an already-initialized [`ClusterControlPlane`].
+    #[must_use]
+    pub fn from_control(control: ClusterControlPlane) -> Self {
+        Self {
+            control,
+            store: TabletStore::new(),
+            local_shards: 1,
+            remote_shard_meta: BTreeMap::new(),
+            s3_put_lsns: BTreeMap::new(),
+            s3_puts_in_flight: BTreeSet::new(),
+            s3_hydrates_in_flight: BTreeSet::new(),
+            pending_p2p_drains: BTreeMap::new(),
+            s3_ops: VecDeque::new(),
+            next_s3_seq: 1,
+        }
+    }
+
+    /// Configures multi-core local RSS sharding across `local_shards` CPU cores.
+    #[must_use]
+    pub fn with_local_shards(mut self, local_shards: usize) -> Self {
+        self.local_shards = local_shards.max(1);
+        self
+    }
+
+    /// Borrows the underlying transport-agnostic [`ClusterControlPlane`].
+    #[inline]
+    #[must_use]
+    pub const fn control(&self) -> &ClusterControlPlane {
+        &self.control
+    }
+
+    /// Mutably borrows the underlying [`ClusterControlPlane`].
+    #[inline]
+    pub fn control_mut(&mut self) -> &mut ClusterControlPlane {
+        &mut self.control
+    }
+
+    /// Borrows this node's active [`ClusterPolicy`].
+    #[inline]
+    #[must_use]
+    pub const fn policy(&self) -> &ClusterPolicy {
+        self.control.policy()
+    }
+
+    /// Borrows this node's [`ClusterBootConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn config(&self) -> &ClusterBootConfig {
+        self.control.config()
+    }
+
+    /// Local node ID (`u32`).
+    #[inline]
+    #[must_use]
+    pub const fn node_id(&self) -> u32 {
+        self.control.node_id().as_u32()
+    }
+
+    /// Local bound IP address.
+    #[inline]
+    #[must_use]
+    pub const fn local_ip(&self) -> IpAddr {
+        self.control.local_ip()
+    }
+
+    /// Total local RSS shards (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn local_shards(&self) -> usize {
+        self.local_shards
+    }
+
+    /// Local core index (`0..local_shards`) hosting `tablet_id`.
+    #[inline]
+    #[must_use]
+    pub const fn core_for_tablet(&self, tablet_id: u32) -> usize {
+        (tablet_id as usize) % self.local_shards
+    }
+
+    /// Returns `true` if `tablet_id` is currently hydrating.
+    #[must_use]
+    pub fn is_tablet_hydrating(&self, tablet_id: u32) -> bool {
+        if self.core_for_tablet(tablet_id) != 0 {
+            self.remote_shard_meta
+                .get(&tablet_id)
+                .is_some_and(|m| m.hydrating)
+        } else {
+            self.store
+                .get_tablet(tablet_id)
+                .is_some_and(|t| t.hydrating)
+        }
+    }
+
+    /// Borrows Core 0's local [`TabletStore`].
+    #[inline]
+    #[must_use]
+    pub const fn store(&self) -> &TabletStore<P> {
+        &self.store
+    }
+
+    /// Mutably borrows Core 0's local [`TabletStore`].
+    #[inline]
+    pub(crate) fn store_mut(&mut self) -> &mut TabletStore<P> {
+        &mut self.store
+    }
+
+    /// Current topology role label (`"Leader"`, `"Candidate"`, `"Follower"`, `"GossipAp"`, `"Static"`).
+    #[inline]
+    #[must_use]
+    pub fn raft_role_str(&self) -> &'static str {
+        self.control.raft_role_str()
+    }
+
+    /// Returns `true` if this node is the current leader/owner.
+    #[inline]
+    #[must_use]
+    pub fn is_leader(&self) -> bool {
+        self.control.is_leader()
+    }
+
+    /// Known Raft leader node ID, if any.
+    #[inline]
+    #[must_use]
+    pub fn leader_id(&self) -> Option<u32> {
+        self.control.leader_id().map(NodeId::as_u32)
+    }
+
+    /// Resolves `node_id`'s private HTTP address (`ip:app_port`), if known.
+    #[must_use]
+    pub fn peer_http_addr(&self, node_id: u32) -> Option<SocketAddr> {
+        self.control.peer_addr_for(NodeId(node_id), EndpointRole::AppHttp)
+    }
+
+    /// Exports an immutable [`ShardTopologySnapshot`] for sibling RSS cores (`1..Q-1`).
+    #[must_use]
+    pub fn export_shard_topology(&self) -> ShardTopologySnapshot {
+        let mut hydrating = BTreeSet::new();
+        for (tid, d) in self.store.iter() {
+            if d.hydrating {
+                hydrating.insert(tid);
+            }
+        }
+        for (&tid, m) in &self.remote_shard_meta {
+            if m.hydrating {
+                hydrating.insert(tid);
+            }
+        }
+        let peer_http_addrs: BTreeMap<u32, SocketAddr> = self
+            .control
+            .all_peer_addrs_for(EndpointRole::AppHttp)
+            .into_iter()
+            .map(|(n, a)| (n.as_u32(), a))
+            .collect();
+
+        ShardTopologySnapshot {
+            generation: self.control.topology_gen(),
+            cluster_name: self.config().cluster_name.clone(),
+            node_id: self.node_id(),
+            az: self.config().az.clone(),
+            local_ip: self.local_ip(),
+            raft_role: self.raft_role_str(),
+            is_leader: self.is_leader(),
+            table: self.control.tablet_table().clone(),
+            draining_tablets: self.control.draining_tablet_ids(),
+            hydrating_tablets: hydrating,
+            peer_http_addrs,
+            s3_enabled: self.config().s3_enabled(),
+        }
+    }
+
+    /// Records updated tablet durability/telemetry metadata reported by an AP RSS core.
+    pub fn on_shard_tablet_meta(
+        &mut self,
+        tablet_id: u32,
+        lsn: u64,
+        dirty: bool,
+        item_count: u64,
+    ) {
+        let m = self.remote_shard_meta.entry(tablet_id).or_default();
+        m.lsn = m.lsn.max(lsn);
+        if dirty {
+            m.dirty = true;
+        }
+        m.item_count = item_count;
+    }
+
+    /// Handles a CRC32C tablet snapshot encoded by an AP RSS core, dispatching it
+    /// to either S3 or direct P2P streaming according to [`crate::policy::HandoffPolicy`].
+    pub fn on_shard_snapshot_ready(
+        &mut self,
+        tablet_id: u32,
+        epoch: u64,
+        lsn: u64,
+        bytes: Vec<u8>,
+        for_drain_epoch: Option<u64>,
+        now_ns: u64,
+    ) -> Vec<ClusterAction> {
+        let mut out = Vec::new();
+        if let Some(dep) = for_drain_epoch
+            && let Some((expected_dep, to_node)) = self.pending_p2p_drains.remove(&tablet_id)
+            && expected_dep.as_u64() == dep
+        {
+            for env in self
+                .control
+                .build_direct_handoff_envelopes(tablet_id, expected_dep, to_node, &bytes)
+            {
+                out.push(ClusterAction::SendHandoff {
+                    to: env.to_addr,
+                    payload: env.payload,
+                });
+            }
+            return out;
+        }
+        if !self.config().s3_enabled() {
+            if let Some(dep) = for_drain_epoch {
+                let acts = self.control.on_handoff_complete(
+                    tablet_id,
+                    RouteEpoch(dep),
+                    HandoffArtifact::Stateless,
+                    now_ns,
+                );
+                self.translate_control_actions(acts, now_ns, &mut out);
+            }
+            return out;
+        }
+        let key = tablet_snapshot_key(&self.config().cluster_name, tablet_id, epoch, lsn);
+        self.s3_puts_in_flight.insert(tablet_id);
+        self.s3_put_lsns.insert(tablet_id, lsn);
+        if let Some(m) = self.remote_shard_meta.get_mut(&tablet_id) {
+            m.last_checkpoint_ns = now_ns;
+        }
+        out.push(ClusterAction::S3PutTabletSnapshot {
+            tablet_id,
+            epoch,
+            lsn,
+            key,
+            bytes,
+            for_drain_epoch,
+        });
+        out
+    }
+
+    /// Triggers immediate S3 checkpoints for all dirty local tablets across all cores.
+    pub fn trigger_all_checkpoints(&mut self, now_ns: u64) -> Vec<ClusterAction> {
+        let mut out = Vec::new();
+        if self.config().s3_enabled() {
+            self.force_s3_checkpoints(now_ns, &mut out);
+        }
+        out
+    }
+
+    /// Dispatches an application-plane HTTP request through `app` on Core 0.
+    pub fn dispatch_http<A: PartitionedApp<Partition = P>>(
+        &mut self,
+        app: &mut A,
+        req: &AppRequest<'_>,
+        now_ns: u64,
+    ) -> (AppOutcome, Vec<ClusterAction>) {
+        let mut ctx = AppContext::new(self, now_ns);
+        let outcome = app.handle_http(req, &mut ctx);
+        (outcome, ctx.into_actions())
+    }
+
+    /// Runs `app`'s periodic timer hook (~50 Hz) on Core 0.
+    pub fn dispatch_app_tick<A: PartitionedApp<Partition = P>>(
+        &mut self,
+        app: &mut A,
+        now_ms: u64,
+        now_ns: u64,
+    ) -> Vec<ClusterAction> {
+        let mut ctx = AppContext::new(self, now_ns);
+        app.on_tick(now_ms, &mut ctx);
+        ctx.into_actions()
+    }
+
+    /// Advances SWIM, Raft/Gossip, SBR, migrations, and periodic S3 checkpoints.
+    pub fn tick(&mut self, now_ns: u64) -> Vec<ClusterAction> {
+        let mut out = Vec::new();
+        let ctrl_acts = self.control.tick(now_ns);
+        self.translate_control_actions(ctrl_acts, now_ns, &mut out);
+        if self.config().s3_enabled()
+            && matches!(
+                self.policy().handoff.strategy,
+                HandoffStrategy::S3Checkpoint { .. } | HandoffStrategy::Hybrid { .. }
+            )
+        {
+            self.maybe_schedule_periodic_s3_checkpoints(now_ns, &mut out);
+        }
+        out
+    }
+
+    /// Processes any inbound control-plane packet/frame (`Swim`, `Raft`, or `Handoff`).
+    pub fn on_control_packet(
+        &mut self,
+        from: SocketAddr,
+        channel: ControlChannel,
+        raw: &[u8],
+        now_ns: u64,
+    ) -> Vec<ClusterAction> {
+        let mut out = Vec::new();
+        let ctrl_acts = self.control.on_control_packet(from, channel, raw, now_ns);
+        self.translate_control_actions(ctrl_acts, now_ns, &mut out);
+        out
+    }
+
+    /// Convenience entrypoint for inbound SWIM UDP datagrams.
+    pub fn on_swim_udp(&mut self, from: SocketAddr, raw: &[u8], now_ns: u64) -> Vec<ClusterAction> {
+        self.on_control_packet(from, ControlChannel::Swim, raw, now_ns)
+    }
+
+    /// Convenience entrypoint for inbound Raft UDP datagrams.
+    pub fn on_raft_udp(&mut self, from: SocketAddr, raw: &[u8], now_ns: u64) -> Vec<ClusterAction> {
+        self.on_control_packet(from, ControlChannel::Raft, raw, now_ns)
+    }
+
+    /// Convenience entrypoint for inbound P2P tablet handoff frames.
+    pub fn on_handoff_packet(
+        &mut self,
+        from: SocketAddr,
+        raw: &[u8],
+        now_ns: u64,
+    ) -> Vec<ClusterAction> {
+        self.on_control_packet(from, ControlChannel::Handoff, raw, now_ns)
+    }
+
+    /// Reports completion of an asynchronous S3 snapshot PUT.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_s3_put_complete(
+        &mut self,
+        tablet_id: u32,
+        key: String,
+        etag: Option<String>,
+        bytes: u64,
+        latency_ms: u64,
+        for_drain_epoch: Option<u64>,
+        ok: bool,
+        error: Option<String>,
+        now_ns: u64,
+    ) -> Vec<ClusterAction> {
+        let mut out = Vec::new();
+        self.s3_puts_in_flight.remove(&tablet_id);
+        let uploaded_lsn = self.s3_put_lsns.remove(&tablet_id).unwrap_or(0);
+        self.record_s3_op(
+            now_ns,
+            "PUT",
+            Some(tablet_id),
+            key.clone(),
+            bytes,
+            latency_ms,
+            ok,
+            etag.clone(),
+            error,
+        );
+        if ok {
+            let core_idx = self.core_for_tablet(tablet_id);
+            if core_idx == 0 {
+                if let Some(t) = self.store.get_tablet(tablet_id) {
+                    let cur_lsn = t.lsn;
+                    let tm = self.store.tablet_mut(tablet_id);
+                    if cur_lsn <= uploaded_lsn {
+                        tm.dirty = false;
+                    }
+                    tm.last_checkpoint_ns = now_ns;
+                    tm.last_s3_key = Some(key.clone());
+                    tm.last_s3_etag = etag.clone();
+                }
+            } else {
+                let m = self.remote_shard_meta.entry(tablet_id).or_default();
+                if m.lsn <= uploaded_lsn {
+                    m.dirty = false;
+                }
+                m.last_checkpoint_ns = now_ns;
+                m.last_s3_key = Some(key.clone());
+                m.last_s3_etag = etag.clone();
+                out.push(ClusterAction::MarkShardCheckpointed {
+                    target_core: core_idx,
+                    tablet_id,
+                    lsn: uploaded_lsn,
+                    s3_key: Some(key.clone()),
+                    s3_etag: etag,
+                });
+            }
+            if let Some(dep) = for_drain_epoch {
+                let acts = self.control.on_handoff_complete(
+                    tablet_id,
+                    RouteEpoch(dep),
+                    HandoffArtifact::S3Key(key),
+                    now_ns,
+                );
+                self.translate_control_actions(acts, now_ns, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Reports completion of an asynchronous S3 snapshot hydration GET.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_s3_hydrate_complete(
+        &mut self,
+        tablet_id: u32,
+        key: Option<String>,
+        etag: Option<String>,
+        snapshot_bytes: Option<Vec<u8>>,
+        latency_ms: u64,
+        ok: bool,
+        error: Option<String>,
+        now_ns: u64,
+    ) -> Vec<ClusterAction> {
+        let mut out = Vec::new();
+        self.s3_hydrates_in_flight.remove(&tablet_id);
+        let byte_len = snapshot_bytes.as_ref().map_or(0, |b| b.len() as u64);
+        self.record_s3_op(
+            now_ns,
+            "GET",
+            Some(tablet_id),
+            key.clone()
+                .unwrap_or_else(|| tablet_snapshot_prefix(&self.config().cluster_name, tablet_id)),
+            byte_len,
+            latency_ms,
+            ok,
+            etag.clone(),
+            error,
+        );
+        let core_idx = self.core_for_tablet(tablet_id);
+        if core_idx == 0 {
+            if ok {
+                if let Some(ref raw) = snapshot_bytes {
+                    if let Err(err) = self
+                        .store
+                        .install_tablet_snapshot(tablet_id, raw, key, etag, now_ns)
+                    {
+                        let t = self.store.tablet_mut(tablet_id);
+                        t.hydrating = false;
+                        t.last_checkpoint_ns = now_ns;
+                        self.control.record_event(
+                            now_ns,
+                            "s3_hydrate_err",
+                            format!("tablet-{tablet_id} snapshot decode error: {err}"),
+                        );
+                    }
+                } else {
+                    let t = self.store.tablet_mut(tablet_id);
+                    t.hydrating = false;
+                    t.last_checkpoint_ns = now_ns;
+                }
+            } else {
+                let t = self.store.tablet_mut(tablet_id);
+                t.hydrating = false;
+                t.last_checkpoint_ns = now_ns;
+            }
+        } else {
+            let m = self.remote_shard_meta.entry(tablet_id).or_default();
+            m.hydrating = false;
+            m.last_checkpoint_ns = now_ns;
+            if ok {
+                m.last_s3_key = key.clone();
+                m.last_s3_etag = etag.clone();
+            }
+            out.push(ClusterAction::InstallShardSnapshot {
+                target_core: core_idx,
+                tablet_id,
+                raw_snapshot: if ok { snapshot_bytes } else { None },
+                s3_key: if ok { key } else { None },
+                s3_etag: if ok { etag } else { None },
+            });
+        }
+        out
+    }
+
+    /// Handles configured admin inspection HTTP endpoints (`<prefix>/{cluster,metrics,health}`).
+    #[must_use]
+    pub fn handle_admin_http(
+        &self,
+        path: &str,
+        runtime: &NodeRuntimeInfo,
+    ) -> Option<(&'static str, &'static str, Vec<u8>)> {
+        let route = self.config().admin.match_route(path)?;
+        match route {
+            AdminRoute::Cluster => {
+                let snap = self.inspect_snapshot(runtime);
+                let body = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
+                Some(("200 OK", "application/json", body))
+            }
+            AdminRoute::Metrics => {
+                let snap = self.inspect_snapshot(runtime);
+                let text = format_prometheus_metrics(&snap);
+                Some((
+                    "200 OK",
+                    "text/plain; version=0.0.4; charset=utf-8",
+                    text.into_bytes(),
+                ))
+            }
+            AdminRoute::Health => {
+                let body = format!(
+                    "{{\"ok\":true,\"node_id\":{},\"raft_role\":\"{}\",\"term\":{},\"uptime_ms\":{}}}\n",
+                    self.node_id(),
+                    self.raft_role_str(),
+                    self.control.raft_term(),
+                    runtime.uptime_ms
+                )
+                .into_bytes();
+                Some(("200 OK", "application/json", body))
+            }
+        }
+    }
+
+    /// Builds a complete [`ClusterInspectSnapshot`] describing this node.
+    #[must_use]
+    pub fn inspect_snapshot(&self, runtime: &NodeRuntimeInfo) -> ClusterInspectSnapshot {
+        let local_node = NodeId(self.node_id());
+        let table = self.control.tablet_table();
+        let mut tablets = Vec::with_capacity(table.num_tablets());
+        for (idx, owner) in table.owners().iter().enumerate() {
+            let tid = idx as u32;
+            let draining = self.control.migration(tid);
+            let target_core = self.core_for_tablet(tid);
+            let (hydrating, key_count, lsn, last_s3_key, last_s3_etag) =
+                if owner.node == local_node && target_core != 0 {
+                    match self.remote_shard_meta.get(&tid) {
+                        Some(m) => (
+                            m.hydrating,
+                            m.item_count,
+                            m.lsn,
+                            m.last_s3_key.clone(),
+                            m.last_s3_etag.clone(),
+                        ),
+                        None => (false, 0, 0, None, None),
+                    }
+                } else {
+                    match self.store.get_tablet(tid) {
+                        Some(d) => (
+                            d.hydrating,
+                            d.state.item_count(),
+                            d.lsn,
+                            d.last_s3_key.clone(),
+                            d.last_s3_etag.clone(),
+                        ),
+                        None => (false, 0, 0, None, None),
+                    }
+                };
+            let state = if draining.is_some() {
+                "Draining"
+            } else if owner.node == local_node && hydrating {
+                "Hydrating"
+            } else {
+                "Active"
+            };
+            let owner_shard = if owner.node == local_node {
+                target_core as u16
+            } else {
+                owner.shard
+            };
+            tablets.push(TabletInspect {
+                tablet_id: tid,
+                owner_node: owner.node.as_u32(),
+                owner_shard,
+                epoch: owner.epoch.as_u64(),
+                state: String::from(state),
+                migrating_to: draining.map(|m| m.to_node.as_u32()),
+                key_count,
+                lsn,
+                last_s3_key,
+                last_s3_etag,
+            });
+        }
+        self.control
+            .build_inspect_snapshot(runtime, tablets, self.s3_ops.iter().cloned().collect())
+    }
+
+    pub(crate) fn force_s3_checkpoints(&mut self, now_ns: u64, out: &mut Vec<ClusterAction>) {
+        let local_node = NodeId(self.node_id());
+        let owners: Vec<(u32, u64)> = self
+            .control
+            .tablet_table()
+            .owners()
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.node == local_node)
+            .map(|(i, o)| (i as u32, o.epoch.as_u64()))
+            .collect();
+        for (tid, epoch) in owners {
+            if self.s3_puts_in_flight.contains(&tid) || self.control.is_draining(tid) {
+                continue;
+            }
+            let core_idx = self.core_for_tablet(tid);
+            if core_idx == 0 {
+                let dirty = self
+                    .store
+                    .get_tablet(tid)
+                    .is_some_and(|d| d.dirty && !d.hydrating);
+                if dirty {
+                    let (lsn, bytes) = self.store.encode_tablet_snapshot(tid);
+                    let key = tablet_snapshot_key(&self.config().cluster_name, tid, epoch, lsn);
+                    self.s3_puts_in_flight.insert(tid);
+                    self.s3_put_lsns.insert(tid, lsn);
+                    self.store.tablet_mut(tid).last_checkpoint_ns = now_ns;
+                    out.push(ClusterAction::S3PutTabletSnapshot {
+                        tablet_id: tid,
+                        epoch,
+                        lsn,
+                        key,
+                        bytes,
+                        for_drain_epoch: None,
+                    });
+                }
+            } else {
+                let dirty = self
+                    .remote_shard_meta
+                    .get(&tid)
+                    .is_some_and(|m| m.dirty && !m.hydrating);
+                if dirty {
+                    self.s3_puts_in_flight.insert(tid);
+                    out.push(ClusterAction::RequestShardSnapshot {
+                        target_core: core_idx,
+                        tablet_id: tid,
+                        epoch,
+                        for_drain_epoch: None,
+                    });
+                }
+            }
+        }
+    }
+
+    fn maybe_schedule_periodic_s3_checkpoints(
+        &mut self,
+        now_ns: u64,
+        out: &mut Vec<ClusterAction>,
+    ) {
+        let interval_ns = self
+            .config()
+            .s3_checkpoint_interval
+            .as_nanos()
+            .min(u128::from(u64::MAX)) as u64;
+        let local_node = NodeId(self.node_id());
+        let owners: Vec<(u32, u64)> = self
+            .control
+            .tablet_table()
+            .owners()
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.node == local_node)
+            .map(|(i, o)| (i as u32, o.epoch.as_u64()))
+            .collect();
+        for (tid, epoch) in owners {
+            if self.s3_puts_in_flight.contains(&tid) || self.control.is_draining(tid) {
+                continue;
+            }
+            let core_idx = self.core_for_tablet(tid);
+            if core_idx == 0 {
+                let due = self.store.get_tablet(tid).is_some_and(|d| {
+                    d.dirty
+                        && !d.hydrating
+                        && now_ns.saturating_sub(d.last_checkpoint_ns) >= interval_ns
+                });
+                if due {
+                    let (lsn, bytes) = self.store.encode_tablet_snapshot(tid);
+                    let key = tablet_snapshot_key(&self.config().cluster_name, tid, epoch, lsn);
+                    self.s3_puts_in_flight.insert(tid);
+                    self.s3_put_lsns.insert(tid, lsn);
+                    self.store.tablet_mut(tid).last_checkpoint_ns = now_ns;
+                    out.push(ClusterAction::S3PutTabletSnapshot {
+                        tablet_id: tid,
+                        epoch,
+                        lsn,
+                        key,
+                        bytes,
+                        for_drain_epoch: None,
+                    });
+                }
+            } else {
+                let due = self.remote_shard_meta.get(&tid).is_some_and(|m| {
+                    m.dirty
+                        && !m.hydrating
+                        && now_ns.saturating_sub(m.last_checkpoint_ns) >= interval_ns
+                });
+                if due {
+                    self.s3_puts_in_flight.insert(tid);
+                    out.push(ClusterAction::RequestShardSnapshot {
+                        target_core: core_idx,
+                        tablet_id: tid,
+                        epoch,
+                        for_drain_epoch: None,
+                    });
+                }
+            }
+        }
+    }
+
+    fn translate_control_actions(
+        &mut self,
+        acts: Vec<ControlAction>,
+        now_ns: u64,
+        out: &mut Vec<ClusterAction>,
+    ) {
+        for act in acts {
+            match act {
+                ControlAction::SendControl(env) => match env.channel {
+                    ControlChannel::Swim => out.push(ClusterAction::SendSwimUdp {
+                        to: env.to_addr,
+                        payload: env.payload,
+                    }),
+                    ControlChannel::Raft => out.push(ClusterAction::SendRaftUdp {
+                        to: env.to_addr,
+                        payload: env.payload,
+                    }),
+                    ControlChannel::Handoff => out.push(ClusterAction::SendHandoff {
+                        to: env.to_addr,
+                        payload: env.payload,
+                    }),
+                    ControlChannel::Admin | ControlChannel::AppData => {}
+                },
+                ControlAction::PersistRaftState { bytes } => {
+                    out.push(ClusterAction::PersistRaftState { bytes });
+                }
+                ControlAction::TabletLifecycle(lc) => {
+                    self.handle_tablet_lifecycle(lc, now_ns, out);
+                }
+                ControlAction::TopologyUpdated { .. }
+                | ControlAction::MembershipEvent(_)
+                | ControlAction::PolicyRejected { .. } => {}
+            }
+        }
+    }
+
+    fn handle_tablet_lifecycle(
+        &mut self,
+        lc: TabletLifecycleAction,
+        now_ns: u64,
+        out: &mut Vec<ClusterAction>,
+    ) {
+        match lc {
+            TabletLifecycleAction::BeginDrain {
+                tablet,
+                drain_epoch,
+                to_node,
+                ..
+            } => {
+                let tid = tablet.as_u32();
+                let dep = drain_epoch.as_u64();
+                let core_idx = self.core_for_tablet(tid);
+                let use_p2p = matches!(
+                    self.policy().handoff.strategy,
+                    HandoffStrategy::DirectPeerStream { .. } | HandoffStrategy::Hybrid { .. }
+                );
+                let use_s3 = self.config().s3_enabled()
+                    && matches!(
+                        self.policy().handoff.strategy,
+                        HandoffStrategy::S3Checkpoint { .. }
+                    );
+
+                if use_p2p {
+                    if core_idx == 0 {
+                        let (_lsn, bytes) = self.store.encode_tablet_snapshot(tid);
+                        for env in self
+                            .control
+                            .build_direct_handoff_envelopes(tid, drain_epoch, to_node, &bytes)
+                        {
+                            out.push(ClusterAction::SendHandoff {
+                                to: env.to_addr,
+                                payload: env.payload,
+                            });
+                        }
+                    } else {
+                        self.pending_p2p_drains.insert(tid, (drain_epoch, to_node));
+                        out.push(ClusterAction::RequestShardSnapshot {
+                            target_core: core_idx,
+                            tablet_id: tid,
+                            epoch: dep,
+                            for_drain_epoch: Some(dep),
+                        });
+                    }
+                } else if use_s3 {
+                    if core_idx == 0 {
+                        let (lsn, bytes) = self.store.encode_tablet_snapshot(tid);
+                        let key = tablet_snapshot_key(&self.config().cluster_name, tid, dep, lsn);
+                        self.s3_puts_in_flight.insert(tid);
+                        self.s3_put_lsns.insert(tid, lsn);
+                        out.push(ClusterAction::S3PutTabletSnapshot {
+                            tablet_id: tid,
+                            epoch: dep,
+                            lsn,
+                            key,
+                            bytes,
+                            for_drain_epoch: Some(dep),
+                        });
+                    } else {
+                        out.push(ClusterAction::RequestShardSnapshot {
+                            target_core: core_idx,
+                            tablet_id: tid,
+                            epoch: dep,
+                            for_drain_epoch: Some(dep),
+                        });
+                    }
+                } else {
+                    let follow = self.control.on_handoff_complete(
+                        tid,
+                        drain_epoch,
+                        HandoffArtifact::Stateless,
+                        now_ns,
+                    );
+                    self.translate_control_actions(follow, now_ns, out);
+                }
+            }
+            TabletLifecycleAction::Activate {
+                tablet,
+                epoch,
+                source,
+                ..
+            } => {
+                let tid = tablet.as_u32();
+                let core_idx = self.core_for_tablet(tid);
+                match source {
+                    HandoffSource::DirectBytes(bytes) => {
+                        if core_idx == 0 {
+                            let _ = self
+                                .store
+                                .install_tablet_snapshot(tid, &bytes, None, None, now_ns);
+                        } else {
+                            let m = self.remote_shard_meta.entry(tid).or_default();
+                            m.hydrating = false;
+                            m.last_checkpoint_ns = now_ns;
+                            out.push(ClusterAction::InstallShardSnapshot {
+                                target_core: core_idx,
+                                tablet_id: tid,
+                                raw_snapshot: Some(bytes),
+                                s3_key: None,
+                                s3_etag: None,
+                            });
+                        }
+                    }
+                    HandoffSource::S3Prefix(prefix) => {
+                        if !self.s3_hydrates_in_flight.contains(&tid) {
+                            self.s3_hydrates_in_flight.insert(tid);
+                            if core_idx == 0 {
+                                self.store.mark_hydrating(tid);
+                            } else {
+                                self.remote_shard_meta.entry(tid).or_default().hydrating = true;
+                            }
+                            out.push(ClusterAction::S3HydrateTablet {
+                                tablet_id: tid,
+                                epoch: epoch.as_u64(),
+                                prefix,
+                            });
+                        }
+                    }
+                    HandoffSource::Stateless => {
+                        if core_idx == 0 {
+                            self.store.tablet_mut(tid).hydrating = false;
+                        } else {
+                            self.remote_shard_meta.entry(tid).or_default().hydrating = false;
+                        }
+                    }
+                }
+            }
+            TabletLifecycleAction::DropLocal { tablet } => {
+                let tid = tablet.as_u32();
+                let core_idx = self.core_for_tablet(tid);
+                if core_idx == 0 {
+                    self.store.drop_tablet(tid);
+                } else {
+                    self.remote_shard_meta.remove(&tid);
+                    out.push(ClusterAction::DropShardTablet {
+                        target_core: core_idx,
+                        tablet_id: tid,
+                    });
+                }
+            }
+            TabletLifecycleAction::PeriodicCheckpoint { .. } => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_s3_op(
+        &mut self,
+        now_ns: u64,
+        op: &str,
+        tablet_id: Option<u32>,
+        key: String,
+        bytes: u64,
+        latency_ms: u64,
+        ok: bool,
+        etag: Option<String>,
+        error: Option<String>,
+    ) {
+        let seq = self.next_s3_seq;
+        self.next_s3_seq = self.next_s3_seq.saturating_add(1);
+        if self.s3_ops.len() >= MAX_RECENT_S3_OPS {
+            self.s3_ops.pop_front();
+        }
+        self.s3_ops.push_back(S3ActivityInspect {
+            seq,
+            uptime_ms: now_ns / 1_000_000,
+            op: String::from(op),
+            tablet_id,
+            key,
+            bytes,
+            latency_ms,
+            ok,
+            etag,
+            error,
+        });
+    }
+}
+
+impl ClusterEngine<KvPartition> {
+    /// Convenience HTTP entrypoint for the built-in [`KvApp`] workload.
+    pub fn handle_app_http(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        now_ns: u64,
+    ) -> AppHttpResponse {
+        let mut req = AppRequest::new(method, path, path, body);
+        req.no_forward = true;
+        let (outcome, actions) = self.dispatch_http(&mut KvApp, &req, now_ns);
+        match outcome {
+            AppOutcome::Respond(r) => AppHttpResponse {
+                status: r.status,
+                content_type: r.content_type,
+                body: r.body,
+                actions,
+            },
+            AppOutcome::Forward { .. } | AppOutcome::ForwardLocalCore { .. } => AppHttpResponse {
+                status: "409 Conflict",
+                content_type: "application/json",
+                body: b"{\"error\":\"not_owner\"}".to_vec(),
+                actions,
+            },
+        }
+    }
+}

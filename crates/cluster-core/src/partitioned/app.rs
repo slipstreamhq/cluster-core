@@ -1,0 +1,988 @@
+//! Actor-agnostic partitioned application trait ([`PartitionedApp`], aliased as
+//! [`MetalApp`]), routing context ([`AppContext`], [`KeyRoute`],
+//! [`PartitionHandle`]), transparent cross-node forwarding ([`AppOutcome::Forward`]),
+//! and the built-in [`KvApp`] workload.
+
+use alloc::{string::String, vec::Vec};
+use core::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+};
+
+pub use http1_core::HttpResponse as AppResponse;
+use serde::Serialize;
+use tablet_topology::{NodeId, RouteRejection};
+
+use crate::partitioned::{
+    engine::{ClusterAction, ClusterEngine},
+    shard::{LocalShardEngine, ShardEffect},
+    tablet_store::{KvPartition, PartitionState},
+};
+
+/// Incoming application-plane HTTP request delivered to [`PartitionedApp::handle_http`].
+#[derive(Clone, Copy, Debug)]
+pub struct AppRequest<'a> {
+    /// HTTP method (`"GET"`, `"PUT"`, `"POST"`, `"DELETE"`, etc.).
+    pub method: &'a str,
+    /// Path component before `?`.
+    pub path: &'a str,
+    /// Full request target including optional query string.
+    pub raw_path: &'a str,
+    /// Request body bytes.
+    pub body: &'a [u8],
+    /// `true` if this request was already forwarded by another cluster node.
+    pub forwarded: bool,
+    /// `true` if the caller opted out of transparent forwarding (`?no_forward=1`).
+    pub no_forward: bool,
+}
+
+impl<'a> AppRequest<'a> {
+    /// Constructs a local, directly-received request with forwarding enabled.
+    #[must_use]
+    pub fn new(method: &'a str, path: &'a str, raw_path: &'a str, body: &'a [u8]) -> Self {
+        let no_forward = raw_path
+            .split_once('?')
+            .is_some_and(|(_, qs)| qs.split('&').any(|p| p == "no_forward=1" || p == "no_forward=true"));
+        Self {
+            method,
+            path,
+            raw_path,
+            body,
+            forwarded: false,
+            no_forward,
+        }
+    }
+}
+
+/// Outcome of handling one HTTP request inside [`PartitionedApp::handle_http`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppOutcome {
+    /// Reply directly from this node.
+    Respond(AppResponse),
+    /// Transparently forward the HTTP request to the tablet's owning node.
+    Forward {
+        /// Owning cluster node ID.
+        owner_node: u32,
+        /// Owning node's private cluster HTTP `ip:app_port`.
+        owner_http_addr: SocketAddr,
+        /// Routed virtual tablet ID.
+        tablet_id: u32,
+        /// Current ownership epoch.
+        epoch: u64,
+    },
+    /// Transparently hand off the HTTP request lock-free to sibling RSS core `target_core`.
+    ForwardLocalCore {
+        /// Owning local core / RSS shard index (`0..num_shards`).
+        target_core: usize,
+        /// Routed virtual tablet ID.
+        tablet_id: u32,
+    },
+}
+
+enum PartitionBackend<'a, P: PartitionState> {
+    Engine {
+        engine: &'a mut ClusterEngine<P>,
+        actions: &'a mut Vec<ClusterAction>,
+    },
+    Shard {
+        shard: &'a mut LocalShardEngine<P>,
+        effects: &'a mut Vec<ShardEffect>,
+    },
+}
+
+/// Scoped mutable access to one locally owned virtual tablet's [`PartitionState`].
+pub struct PartitionHandle<'a, P: PartitionState> {
+    tablet_id: u32,
+    epoch: u64,
+    backend: PartitionBackend<'a, P>,
+}
+
+impl<P: PartitionState> fmt::Debug for PartitionHandle<'_, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PartitionHandle")
+            .field("tablet_id", &self.tablet_id)
+            .field("epoch", &self.epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P: PartitionState> PartitionHandle<'_, P> {
+    /// Virtual tablet ID (`0..num_tablets`).
+    #[inline]
+    #[must_use]
+    pub const fn tablet_id(&self) -> u32 {
+        self.tablet_id
+    }
+
+    /// Committed ownership epoch for this tablet.
+    #[inline]
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Current monotonic tablet LSN (`0` if never mutated).
+    #[inline]
+    #[must_use]
+    pub fn lsn(&self) -> u64 {
+        match &self.backend {
+            PartitionBackend::Engine { engine, .. } => engine
+                .store()
+                .get_tablet(self.tablet_id)
+                .map_or(0, |t| t.lsn),
+            PartitionBackend::Shard { shard, .. } => shard
+                .store()
+                .get_tablet(self.tablet_id)
+                .map_or(0, |t| t.lsn),
+        }
+    }
+
+    /// Immutably borrows the hosted [`PartitionState`] (if initialized).
+    #[inline]
+    #[must_use]
+    pub fn state(&self) -> Option<&P> {
+        match &self.backend {
+            PartitionBackend::Engine { engine, .. } => engine
+                .store()
+                .get_tablet(self.tablet_id)
+                .map(|t| &t.state),
+            PartitionBackend::Shard { shard, .. } => shard
+                .store()
+                .get_tablet(self.tablet_id)
+                .map(|t| &t.state),
+        }
+    }
+
+    /// Mutates this tablet's [`PartitionState`], bumps its monotonic `lsn`,
+    /// marks it dirty for checkpointing, and optionally emits a durable WAL frame.
+    pub fn mutate<R>(&mut self, wal_payload: Option<Vec<u8>>, f: impl FnOnce(&mut P) -> R) -> (u64, R) {
+        match &mut self.backend {
+            PartitionBackend::Engine { engine, actions } => {
+                let (lsn, res) = engine.store_mut().mutate(self.tablet_id, f);
+                if let Some(payload) = wal_payload {
+                    actions.push(ClusterAction::PersistTabletWal {
+                        tablet_id: self.tablet_id,
+                        lsn,
+                        payload,
+                    });
+                }
+                (lsn, res)
+            }
+            PartitionBackend::Shard { shard, effects } => {
+                let (lsn, res) = shard.store_mut().mutate(self.tablet_id, f);
+                let item_count = shard
+                    .store()
+                    .get_tablet(self.tablet_id)
+                    .map_or(0, |t| t.state.item_count());
+                if let Some(payload) = wal_payload {
+                    effects.push(ShardEffect::PersistTabletWal {
+                        tablet_id: self.tablet_id,
+                        lsn,
+                        payload,
+                    });
+                }
+                effects.push(ShardEffect::ReportTabletMeta {
+                    tablet_id: self.tablet_id,
+                    lsn,
+                    dirty: true,
+                    item_count,
+                });
+                (lsn, res)
+            }
+        }
+    }
+}
+
+/// Resolution of a logical routing key against the committed tablet table.
+pub enum KeyRoute<'a, P: PartitionState> {
+    /// This node and local core own the tablet and it is hydrated and ready.
+    Local(PartitionHandle<'a, P>),
+    /// This node owns the tablet, but sibling local RSS core `target_core` owns it.
+    OtherCore {
+        /// Owning local core / RSS shard index.
+        target_core: usize,
+        /// Virtual tablet ID.
+        tablet_id: u32,
+    },
+    /// This node owns the tablet but is currently hydrating its snapshot.
+    Hydrating {
+        /// Virtual tablet ID currently hydrating.
+        tablet_id: u32,
+    },
+    /// Another cluster node owns the tablet (or tablet is draining).
+    Remote {
+        /// Virtual tablet ID.
+        tablet_id: u32,
+        /// Current ownership epoch.
+        epoch: u64,
+        /// Owning peer node ID (if known).
+        owner_node: Option<u32>,
+        /// Owning peer's private HTTP address, if known.
+        owner_http_addr: Option<SocketAddr>,
+    },
+    /// Cluster topology is not yet initialized.
+    Unavailable,
+}
+
+impl<P: PartitionState> fmt::Debug for KeyRoute<'_, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Local(h) => f.debug_tuple("Local").field(h).finish(),
+            Self::OtherCore {
+                target_core,
+                tablet_id,
+            } => f
+                .debug_struct("OtherCore")
+                .field("target_core", target_core)
+                .field("tablet_id", tablet_id)
+                .finish(),
+            Self::Hydrating { tablet_id } => {
+                f.debug_struct("Hydrating").field("tablet_id", tablet_id).finish()
+            }
+            Self::Remote {
+                tablet_id,
+                epoch,
+                owner_node,
+                owner_http_addr,
+            } => f
+                .debug_struct("Remote")
+                .field("tablet_id", tablet_id)
+                .field("epoch", epoch)
+                .field("owner_node", owner_node)
+                .field("owner_http_addr", owner_http_addr)
+                .finish(),
+            Self::Unavailable => f.write_str("Unavailable"),
+        }
+    }
+}
+
+enum AppContextBackend<'a, P: PartitionState> {
+    Engine {
+        engine: &'a mut ClusterEngine<P>,
+        actions: Vec<ClusterAction>,
+    },
+    Shard {
+        shard: &'a mut LocalShardEngine<P>,
+        effects: Vec<ShardEffect>,
+    },
+}
+
+/// Execution context passed to [`PartitionedApp::handle_http`] and [`PartitionedApp::on_tick`].
+pub struct AppContext<'a, P: PartitionState> {
+    backend: AppContextBackend<'a, P>,
+    now_ns: u64,
+}
+
+impl<P: PartitionState> fmt::Debug for AppContext<'_, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let pending = match &self.backend {
+            AppContextBackend::Engine { actions, .. } => actions.len(),
+            AppContextBackend::Shard { effects, .. } => effects.len(),
+        };
+        f.debug_struct("AppContext")
+            .field("node_id", &self.node_id())
+            .field("local_core", &self.local_core())
+            .field("pending_actions", &pending)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, P: PartitionState> AppContext<'a, P> {
+    pub(crate) fn new(engine: &'a mut ClusterEngine<P>, now_ns: u64) -> Self {
+        Self {
+            backend: AppContextBackend::Engine {
+                engine,
+                actions: Vec::new(),
+            },
+            now_ns,
+        }
+    }
+
+    pub(crate) fn new_shard(shard: &'a mut LocalShardEngine<P>, now_ns: u64) -> Self {
+        Self {
+            backend: AppContextBackend::Shard {
+                shard,
+                effects: Vec::new(),
+            },
+            now_ns,
+        }
+    }
+
+    pub(crate) fn into_actions(self) -> Vec<ClusterAction> {
+        match self.backend {
+            AppContextBackend::Engine { actions, .. } => actions,
+            AppContextBackend::Shard { .. } => Vec::new(),
+        }
+    }
+
+    pub(crate) fn into_shard_effects(self) -> Vec<ShardEffect> {
+        match self.backend {
+            AppContextBackend::Shard { effects, .. } => effects,
+            AppContextBackend::Engine { .. } => Vec::new(),
+        }
+    }
+
+    /// 0-based local CPU core / RSS shard index handling this request.
+    #[inline]
+    #[must_use]
+    pub fn local_core(&self) -> usize {
+        match &self.backend {
+            AppContextBackend::Engine { .. } => 0,
+            AppContextBackend::Shard { shard, .. } => shard.shard_id(),
+        }
+    }
+
+    /// Total number of active local RSS shards on this node (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub fn local_shards(&self) -> usize {
+        match &self.backend {
+            AppContextBackend::Engine { engine, .. } => engine.local_shards(),
+            AppContextBackend::Shard { shard, .. } => shard.num_shards(),
+        }
+    }
+
+    /// Logical cluster name.
+    #[inline]
+    #[must_use]
+    pub fn cluster_name(&self) -> &str {
+        match &self.backend {
+            AppContextBackend::Engine { engine, .. } => &engine.config().cluster_name,
+            AppContextBackend::Shard { shard, .. } => &shard.topology().cluster_name,
+        }
+    }
+
+    /// Local cluster node ID.
+    #[inline]
+    #[must_use]
+    pub fn node_id(&self) -> u32 {
+        match &self.backend {
+            AppContextBackend::Engine { engine, .. } => engine.node_id(),
+            AppContextBackend::Shard { shard, .. } => shard.topology().node_id,
+        }
+    }
+
+    /// Local availability zone label.
+    #[inline]
+    #[must_use]
+    pub fn az(&self) -> &str {
+        match &self.backend {
+            AppContextBackend::Engine { engine, .. } => &engine.config().az,
+            AppContextBackend::Shard { shard, .. } => &shard.topology().az,
+        }
+    }
+
+    /// Local IP address (IPv4 or IPv6).
+    #[inline]
+    #[must_use]
+    pub fn local_ip(&self) -> IpAddr {
+        match &self.backend {
+            AppContextBackend::Engine { engine, .. } => engine.local_ip(),
+            AppContextBackend::Shard { shard, .. } => shard.topology().local_ip,
+        }
+    }
+
+    /// Current topology role string.
+    #[inline]
+    #[must_use]
+    pub fn raft_role_str(&self) -> &'static str {
+        match &self.backend {
+            AppContextBackend::Engine { engine, .. } => engine.raft_role_str(),
+            AppContextBackend::Shard { shard, .. } => shard.topology().raft_role,
+        }
+    }
+
+    /// `true` if this node is currently the leader.
+    #[inline]
+    #[must_use]
+    pub fn is_leader(&self) -> bool {
+        match &self.backend {
+            AppContextBackend::Engine { engine, .. } => engine.is_leader(),
+            AppContextBackend::Shard { shard, .. } => shard.topology().is_leader,
+        }
+    }
+
+    /// Current committed topology epoch.
+    #[inline]
+    #[must_use]
+    pub fn topology_epoch(&self) -> u64 {
+        match &self.backend {
+            AppContextBackend::Engine { engine, .. } => {
+                engine.control().tablet_table().topology_epoch().as_u64()
+            }
+            AppContextBackend::Shard { shard, .. } => {
+                shard.topology().table.topology_epoch().as_u64()
+            }
+        }
+    }
+
+    /// Total number of virtual tablets in the cluster.
+    #[inline]
+    #[must_use]
+    pub fn num_tablets(&self) -> u32 {
+        match &self.backend {
+            AppContextBackend::Engine { engine, .. } => {
+                engine.control().tablet_table().num_tablets() as u32
+            }
+            AppContextBackend::Shard { shard, .. } => shard.topology().table.num_tablets() as u32,
+        }
+    }
+
+    /// Monotonic node timestamp in nanoseconds.
+    #[inline]
+    #[must_use]
+    pub const fn now_ns(&self) -> u64 {
+        self.now_ns
+    }
+
+    /// Resolves `node_id`'s private HTTP `ip:app_port` address if known.
+    #[inline]
+    #[must_use]
+    pub fn peer_http_addr(&self, node_id: u32) -> Option<SocketAddr> {
+        match &self.backend {
+            AppContextBackend::Engine { engine, .. } => engine.peer_http_addr(node_id),
+            AppContextBackend::Shard { shard, .. } => shard.topology().peer_http_addr(node_id),
+        }
+    }
+
+    /// Computes the virtual tablet ID for logical routing `key`.
+    #[inline]
+    #[must_use]
+    pub fn tablet_for_key(&self, key: &str) -> u32 {
+        match &self.backend {
+            AppContextBackend::Engine { engine, .. } => {
+                engine.control().tablet_table().tablet_for_key(key).as_u32()
+            }
+            AppContextBackend::Shard { shard, .. } => {
+                shard.topology().table.tablet_for_key(key).as_u32()
+            }
+        }
+    }
+
+    /// Routes `key` through the committed tablet ownership table and local shard map.
+    pub fn route_key(&mut self, key: &str) -> KeyRoute<'_, P> {
+        match &mut self.backend {
+            AppContextBackend::Engine { engine, actions } => {
+                let local_node = NodeId(engine.node_id());
+                let (tid, owner_epoch, rejection) = {
+                    let ctrl = engine.control();
+                    let tid = ctrl.tablet_table().tablet_for_key(key);
+                    let Some(owner) = ctrl.tablet_owner(tid.as_u32()) else {
+                        return KeyRoute::Unavailable;
+                    };
+                    let rej = ctrl
+                        .validate_ownership(tid, owner.epoch, local_node, None)
+                        .err();
+                    (tid.as_u32(), owner.epoch.as_u64(), rej)
+                };
+
+                if let Some(rej) = rejection {
+                    let owner_node = match rej {
+                        RouteRejection::NotOwner {
+                            owner_hint: Some(h),
+                            ..
+                        } => Some(h.node.as_u32()),
+                        _ => None,
+                    };
+                    let owner_http_addr = owner_node.and_then(|n| engine.peer_http_addr(n));
+                    return KeyRoute::Remote {
+                        tablet_id: tid,
+                        epoch: owner_epoch,
+                        owner_node,
+                        owner_http_addr,
+                    };
+                }
+
+                if engine.is_tablet_hydrating(tid) {
+                    return KeyRoute::Hydrating { tablet_id: tid };
+                }
+
+                let target_core = engine.core_for_tablet(tid);
+                if target_core != 0 {
+                    return KeyRoute::OtherCore {
+                        target_core,
+                        tablet_id: tid,
+                    };
+                }
+
+                KeyRoute::Local(PartitionHandle {
+                    tablet_id: tid,
+                    epoch: owner_epoch,
+                    backend: PartitionBackend::Engine { engine, actions },
+                })
+            }
+            AppContextBackend::Shard { shard, effects } => {
+                let local_node = NodeId(shard.topology().node_id);
+                let tid = shard.topology().table.tablet_for_key(key).as_u32();
+                let Some(owner) = shard.topology().owner(tid) else {
+                    return KeyRoute::Unavailable;
+                };
+                let owner_epoch = owner.epoch.as_u64();
+                if owner.node != local_node {
+                    let owner_http_addr = shard.topology().peer_http_addr(owner.node.as_u32());
+                    return KeyRoute::Remote {
+                        tablet_id: tid,
+                        epoch: owner_epoch,
+                        owner_node: Some(owner.node.as_u32()),
+                        owner_http_addr,
+                    };
+                }
+                if shard.topology().is_draining(tid) {
+                    return KeyRoute::Remote {
+                        tablet_id: tid,
+                        epoch: owner_epoch,
+                        owner_node: None,
+                        owner_http_addr: None,
+                    };
+                }
+                if shard.topology().is_hydrating(tid)
+                    || shard.store().get_tablet(tid).is_some_and(|t| t.hydrating)
+                {
+                    return KeyRoute::Hydrating { tablet_id: tid };
+                }
+                let target_core = shard.core_for_tablet(tid);
+                if target_core != shard.shard_id() {
+                    return KeyRoute::OtherCore {
+                        target_core,
+                        tablet_id: tid,
+                    };
+                }
+                KeyRoute::Local(PartitionHandle {
+                    tablet_id: tid,
+                    epoch: owner_epoch,
+                    backend: PartitionBackend::Shard { shard, effects },
+                })
+            }
+        }
+    }
+
+    /// Returns either [`AppOutcome::Forward`] or a `409 Conflict` JSON owner hint.
+    #[must_use]
+    pub fn forward_or_conflict(
+        &self,
+        req: &AppRequest<'_>,
+        tablet_id: u32,
+        epoch: u64,
+        owner_node: Option<u32>,
+        owner_http_addr: Option<SocketAddr>,
+    ) -> AppOutcome {
+        if !req.forwarded
+            && !req.no_forward
+            && let (Some(node), Some(addr)) = (owner_node, owner_http_addr)
+            && node != self.node_id()
+        {
+            return AppOutcome::Forward {
+                owner_node: node,
+                owner_http_addr: addr,
+                tablet_id,
+                epoch,
+            };
+        }
+        #[derive(Serialize)]
+        struct NotOwnerBody {
+            error: &'static str,
+            tablet: u32,
+            owner_node: Option<u32>,
+            epoch: u64,
+        }
+        let body = serde_json::to_vec(&NotOwnerBody {
+            error: "not_owner",
+            tablet: tablet_id,
+            owner_node,
+            epoch,
+        })
+        .unwrap_or_else(|_| b"{\"error\":\"not_owner\"}".to_vec());
+        AppOutcome::Respond(AppResponse::json("409 Conflict", body))
+    }
+
+    /// Returns all `(tablet_id, epoch)` pairs currently owned and ready on this core.
+    #[must_use]
+    pub fn owned_active_tablets(&self) -> Vec<(u32, u64)> {
+        match &self.backend {
+            AppContextBackend::Engine { engine, .. } => {
+                let local_node = NodeId(engine.node_id());
+                let ctrl = engine.control();
+                let mut out = Vec::new();
+                for (idx, owner) in ctrl.tablet_table().owners().iter().enumerate() {
+                    let tid = idx as u32;
+                    if owner.node == local_node
+                        && engine.core_for_tablet(tid) == 0
+                        && !ctrl.is_draining(tid)
+                        && !engine.is_tablet_hydrating(tid)
+                    {
+                        out.push((tid, owner.epoch.as_u64()));
+                    }
+                }
+                out
+            }
+            AppContextBackend::Shard { shard, .. } => {
+                let topo = shard.topology();
+                let local_node = NodeId(topo.node_id);
+                let mut out = Vec::new();
+                for (idx, owner) in topo.table.owners().iter().enumerate() {
+                    let tid = idx as u32;
+                    if owner.node == local_node
+                        && shard.owns_tablet_slot(tid)
+                        && !topo.is_draining(tid)
+                        && !topo.is_hydrating(tid)
+                        && !shard.store().get_tablet(tid).is_some_and(|t| t.hydrating)
+                    {
+                        out.push((tid, owner.epoch.as_u64()));
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// Immutably inspects all active `(tablet_id, epoch, &P)` partitions owned by this core.
+    #[must_use]
+    pub fn local_partitions(&self) -> Vec<(u32, u64, &P)> {
+        match &self.backend {
+            AppContextBackend::Engine { engine, .. } => {
+                let local_node = NodeId(engine.node_id());
+                let ctrl = engine.control();
+                let mut out = Vec::new();
+                for (idx, owner) in ctrl.tablet_table().owners().iter().enumerate() {
+                    let tid = idx as u32;
+                    if owner.node == local_node
+                        && engine.core_for_tablet(tid) == 0
+                        && let Some(t) = engine.store().get_tablet(tid)
+                        && !t.hydrating
+                    {
+                        out.push((tid, owner.epoch.as_u64(), &t.state));
+                    }
+                }
+                out
+            }
+            AppContextBackend::Shard { shard, .. } => {
+                let topo = shard.topology();
+                let local_node = NodeId(topo.node_id);
+                let mut out = Vec::new();
+                for (idx, owner) in topo.table.owners().iter().enumerate() {
+                    let tid = idx as u32;
+                    if owner.node == local_node
+                        && shard.owns_tablet_slot(tid)
+                        && !topo.is_hydrating(tid)
+                        && let Some(t) = shard.store().get_tablet(tid)
+                        && !t.hydrating
+                    {
+                        out.push((tid, owner.epoch.as_u64(), &t.state));
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// Opens mutable access to locally owned active `tablet_id` on this core.
+    pub fn local_tablet_mut(&mut self, tablet_id: u32) -> Option<PartitionHandle<'_, P>> {
+        match &mut self.backend {
+            AppContextBackend::Engine { engine, actions } => {
+                if engine.core_for_tablet(tablet_id) != 0 {
+                    return None;
+                }
+                let local_node = NodeId(engine.node_id());
+                let epoch = {
+                    let ctrl = engine.control();
+                    let owner = ctrl.tablet_owner(tablet_id)?;
+                    if owner.node != local_node || ctrl.is_draining(tablet_id) {
+                        return None;
+                    }
+                    owner.epoch.as_u64()
+                };
+                if engine.is_tablet_hydrating(tablet_id) {
+                    return None;
+                }
+                Some(PartitionHandle {
+                    tablet_id,
+                    epoch,
+                    backend: PartitionBackend::Engine { engine, actions },
+                })
+            }
+            AppContextBackend::Shard { shard, effects } => {
+                if !shard.owns_tablet_slot(tablet_id) {
+                    return None;
+                }
+                let epoch = {
+                    let topo = shard.topology();
+                    let owner = topo.owner(tablet_id)?;
+                    if owner.node != NodeId(topo.node_id)
+                        || topo.is_draining(tablet_id)
+                        || topo.is_hydrating(tablet_id)
+                    {
+                        return None;
+                    }
+                    owner.epoch.as_u64()
+                };
+                if shard
+                    .store()
+                    .get_tablet(tablet_id)
+                    .is_some_and(|t| t.hydrating)
+                {
+                    return None;
+                }
+                Some(PartitionHandle {
+                    tablet_id,
+                    epoch,
+                    backend: PartitionBackend::Shard { shard, effects },
+                })
+            }
+        }
+    }
+
+    /// Returns `(tablet_id, owner_node, owner_http_addr)` for every virtual tablet.
+    #[must_use]
+    pub fn all_tablet_owners(&self) -> Vec<(u32, u32, Option<SocketAddr>)> {
+        match &self.backend {
+            AppContextBackend::Engine { engine, .. } => engine
+                .control()
+                .tablet_table()
+                .owners()
+                .iter()
+                .enumerate()
+                .map(|(idx, o)| {
+                    (
+                        idx as u32,
+                        o.node.as_u32(),
+                        engine.peer_http_addr(o.node.as_u32()),
+                    )
+                })
+                .collect(),
+            AppContextBackend::Shard { shard, .. } => {
+                let topo = shard.topology();
+                topo.table
+                    .owners()
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, o)| {
+                        (
+                            idx as u32,
+                            o.node.as_u32(),
+                            topo.peer_http_addr(o.node.as_u32()),
+                        )
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Triggers immediate checkpoints for all dirty local tablets across all local cores.
+    pub fn trigger_checkpoints(&mut self) -> usize {
+        match &mut self.backend {
+            AppContextBackend::Engine { engine, actions } => {
+                let before = actions.len();
+                if engine.config().s3_enabled() {
+                    engine.force_s3_checkpoints(self.now_ns, actions);
+                }
+                actions.len().saturating_sub(before)
+            }
+            AppContextBackend::Shard { shard, effects } => {
+                if !shard.topology().s3_enabled {
+                    return 0;
+                }
+                effects.push(ShardEffect::TriggerAllCheckpoints);
+                let local_dirty = shard
+                    .store()
+                    .iter()
+                    .filter(|(_, d)| d.dirty && !d.hydrating)
+                    .count();
+                local_dirty.max(1)
+            }
+        }
+    }
+}
+
+/// Pure `#![no_std]` partitioned application trait hosted unchanged on Tokio,
+/// Linux `io_uring` Glommio, Bare-Metal UEFI, and [`crate::partitioned::SimAppCluster`].
+pub trait PartitionedApp: Default + fmt::Debug + 'static {
+    /// Per-tablet durable state snapshotted to S3 or streamed P2P on failover.
+    type Partition: PartitionState;
+
+    /// Short service label reported in telemetry and `GET /` responses.
+    fn service_name(&self) -> &'static str {
+        "cluster-partitioned-app"
+    }
+
+    /// Handles an incoming application-plane HTTP request.
+    fn handle_http(
+        &mut self,
+        req: &AppRequest<'_>,
+        ctx: &mut AppContext<'_, Self::Partition>,
+    ) -> AppOutcome;
+
+    /// Optional periodic timer hook invoked on Core 0 (~50 Hz / every 20 ms).
+    fn on_tick(&mut self, _now_ms: u64, _ctx: &mut AppContext<'_, Self::Partition>) {}
+}
+
+/// Compatibility alias preserving the `MetalApp` name across bare-metal crates.
+pub use PartitionedApp as MetalApp;
+
+/// Built-in partitioned key-value [`PartitionedApp`] (`GET /`, `GET/PUT /kv/<key>`,
+/// `POST /checkpoint`) with transparent cross-node forwarding.
+#[derive(Clone, Debug, Default)]
+pub struct KvApp;
+
+impl PartitionedApp for KvApp {
+    type Partition = KvPartition;
+
+    fn service_name(&self) -> &'static str {
+        "glommio-metal-cluster"
+    }
+
+    fn handle_http(
+        &mut self,
+        req: &AppRequest<'_>,
+        ctx: &mut AppContext<'_, Self::Partition>,
+    ) -> AppOutcome {
+        if req.method == "GET" && req.path == "/" {
+            #[derive(Serialize)]
+            struct Endpoints {
+                kv: &'static str,
+                checkpoint: &'static str,
+            }
+            #[derive(Serialize)]
+            struct KvInfo<'a> {
+                service: &'static str,
+                cluster: &'a str,
+                node_id: u32,
+                az: &'a str,
+                raft_role: &'static str,
+                topology_epoch: u64,
+                num_tablets: u32,
+                endpoints: Endpoints,
+            }
+            let body = serde_json::to_vec(&KvInfo {
+                service: self.service_name(),
+                cluster: ctx.cluster_name(),
+                node_id: ctx.node_id(),
+                az: ctx.az(),
+                raft_role: ctx.raft_role_str(),
+                topology_epoch: ctx.topology_epoch(),
+                num_tablets: ctx.num_tablets(),
+                endpoints: Endpoints {
+                    kv: "GET/PUT /kv/<key>",
+                    checkpoint: "POST /checkpoint",
+                },
+            })
+            .unwrap_or_else(|_| b"{}".to_vec());
+            return AppOutcome::Respond(AppResponse::ok_json(body));
+        }
+
+        if req.method == "POST" && req.path == "/checkpoint" {
+            #[derive(Serialize)]
+            struct CheckpointResp {
+                triggered_checkpoints: usize,
+            }
+            let count = ctx.trigger_checkpoints();
+            let body = serde_json::to_vec(&CheckpointResp {
+                triggered_checkpoints: count,
+            })
+            .unwrap_or_else(|_| b"{}".to_vec());
+            return AppOutcome::Respond(AppResponse::ok_json(body));
+        }
+
+        if let Some(key) = req.path.strip_prefix("/kv/") {
+            if key.is_empty() || key.len() > 256 {
+                return AppOutcome::Respond(AppResponse::bad_request("invalid key"));
+            }
+            let node_id = ctx.node_id();
+            match ctx.route_key(key) {
+                KeyRoute::Unavailable => {
+                    return AppOutcome::Respond(AppResponse::service_unavailable(
+                        "topology unavailable",
+                    ));
+                }
+                KeyRoute::Hydrating { tablet_id } => {
+                    #[derive(Serialize)]
+                    struct HydratingBody {
+                        error: &'static str,
+                        tablet: u32,
+                    }
+                    let body = serde_json::to_vec(&HydratingBody {
+                        error: "hydrating",
+                        tablet: tablet_id,
+                    })
+                    .unwrap_or_else(|_| b"{\"error\":\"hydrating\"}".to_vec());
+                    return AppOutcome::Respond(AppResponse::json("503 Service Unavailable", body));
+                }
+                KeyRoute::OtherCore {
+                    target_core,
+                    tablet_id,
+                } => {
+                    return AppOutcome::ForwardLocalCore {
+                        target_core,
+                        tablet_id,
+                    };
+                }
+                KeyRoute::Remote {
+                    tablet_id,
+                    epoch,
+                    owner_node,
+                    owner_http_addr,
+                } => {
+                    return ctx.forward_or_conflict(
+                        req,
+                        tablet_id,
+                        epoch,
+                        owner_node,
+                        owner_http_addr,
+                    );
+                }
+                KeyRoute::Local(mut part) => {
+                    let tid = part.tablet_id();
+                    let epoch = part.epoch();
+                    return match req.method {
+                        "GET" => match part.state().and_then(|kv| kv.get(key)) {
+                            Some(val) => AppOutcome::Respond(AppResponse::ok_bytes(val.to_vec())),
+                            None => {
+                                #[derive(Serialize)]
+                                struct MissingBody {
+                                    error: &'static str,
+                                    tablet: u32,
+                                    node: u32,
+                                }
+                                let body = serde_json::to_vec(&MissingBody {
+                                    error: "not_found",
+                                    tablet: tid,
+                                    node: node_id,
+                                })
+                                .unwrap_or_else(|_| b"{\"error\":\"not_found\"}".to_vec());
+                                AppOutcome::Respond(AppResponse::json("404 Not Found", body))
+                            }
+                        },
+                        "PUT" | "POST" => {
+                            let mut wal_payload = Vec::with_capacity(key.len() + 1 + req.body.len());
+                            wal_payload.extend_from_slice(key.as_bytes());
+                            wal_payload.push(b'=');
+                            wal_payload.extend_from_slice(req.body);
+                            let (lsn, ()) = part.mutate(Some(wal_payload), |kv| {
+                                kv.put(String::from(key), req.body.to_vec());
+                            });
+                            #[derive(Serialize)]
+                            struct PutResp {
+                                ok: bool,
+                                node: u32,
+                                tablet: u32,
+                                epoch: u64,
+                                lsn: u64,
+                            }
+                            let body = serde_json::to_vec(&PutResp {
+                                ok: true,
+                                node: node_id,
+                                tablet: tid,
+                                epoch,
+                                lsn,
+                            })
+                            .unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
+                            AppOutcome::Respond(AppResponse::ok_json(body))
+                        }
+                        _ => AppOutcome::Respond(AppResponse::method_not_allowed()),
+                    };
+                }
+            }
+        }
+
+        AppOutcome::Respond(AppResponse::not_found("not_found"))
+    }
+}

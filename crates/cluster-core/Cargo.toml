@@ -28,4 +28,4 @@ tablet-topology         = { git = "https://github.com/slipstreamhq/tablet-topolo
 
 [dev-dependencies]
 futures-lite = "2"
-s3-core      = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "51f179b", default-features = false }
+s3-core      = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "78b2d44", default-features = false }

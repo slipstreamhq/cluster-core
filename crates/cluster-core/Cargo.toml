@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace      = true
 authors.workspace      = true
 repository.workspace   = true
+readme                 = "../../README.md"
 description            = "Pure-Rust #![no_std] + alloc, #![forbid(unsafe_code)] composable cluster control plane, Ops policies, transport-agnostic SWIM/Raft/SBR/migration orchestration, 1-port priority mux framing, pluggable state handoff, and optional actor-free partitioned application engine."
 keywords               = ["cluster", "raft", "swim", "sharding", "no-std"]
 categories             = ["no-std", "network-programming", "concurrency"]

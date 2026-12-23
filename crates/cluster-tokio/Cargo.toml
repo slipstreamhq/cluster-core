@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace      = true
 authors.workspace      = true
 repository.workspace   = true
+readme                 = "../../README.md"
 description            = "Tokio multi-transport host driver for cluster-core (UDP, 1-port TCP mux, 1-port TLS 1.3 mTLS mux, 1-port QUIC mux, journal-core WAL, and optional s3-tokio)."
 keywords               = ["raft", "swim", "sharding", "tokio", "cluster"]
 categories             = ["asynchronous", "network-programming"]
@@ -17,7 +18,7 @@ quic    = ["tls", "dep:bytes", "dep:quinn-proto"]
 
 [dependencies]
 bytes                   = { version = "1", optional = true }
-cluster-core            = { path = "../cluster-core", features = ["std", "partitioned"] }
+cluster-core            = { path = "../cluster-core", version = "0.1.0", features = ["std", "partitioned"] }
 glommio-cluster-inspect = { git = "https://github.com/slipstreamhq/cluster-inspect.git", rev = "57ba523" }
 http1-core              = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "1a699c6" }
 journal-core            = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33" }

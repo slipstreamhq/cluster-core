@@ -1267,3 +1267,79 @@ fn jepsen_dst_random_nemesis_fuzz_multi_seed() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 9. Raft §4.2.3 Disruptive Removed Server (live healed zombie after RemoveVoter)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn jepsen_dst_disruptive_removed_server_cannot_disrupt_quorum() {
+    let mut sim = SimAppCluster::<KvApp>::three_node().with_seed(0x4230_0001);
+    let mut history = LinearizabilityHistory::new();
+
+    for i in 0..16 {
+        assert_eq!(
+            sim_put(
+                &mut sim,
+                &mut history,
+                1,
+                &format!("r423-k{i:02}"),
+                format!("v1-{i:02}").as_bytes(),
+            ),
+            "200 OK"
+        );
+    }
+    step_and_check(&mut sim, 40, 25);
+
+    let victim = sim.leader_id().expect("leader");
+    let survivors: Vec<u32> = (1..=3).filter(|&n| n != victim).collect();
+    sim.isolate_node(victim);
+    step_and_check(&mut sim, 180, 25);
+
+    // Replace quarantined victim with cold node-4 so victim is removed from voters.
+    sim.add_node(4, 1, vec![1, 2, 3]);
+    step_and_check(&mut sim, 220, 25);
+    assert!(sim.engine(4).unwrap().control().is_voter());
+    assert!(
+        !sim.engine(4)
+            .unwrap()
+            .inspect_snapshot(&cluster_core::NodeRuntimeInfo::default())
+            .raft
+            .voters
+            .contains(&victim),
+        "victim must be removed from committed voters once node-4 replaces it"
+    );
+
+    // Heal the removed victim WITHOUT killing it! Its election timer will fire
+    // repeatedly and blast higher-term RequestVote RPCs at the active cluster.
+    sim.heal_all_partitions();
+    let term_before = sim.engine(4).unwrap().control().raft_term();
+    let leader_before = sim.leader_id().expect("active leader");
+
+    // Run 6 full seconds (10+ election timeouts on the removed zombie!) while
+    // serving continuous KV reads & writes on the healthy 3-node quorum.
+    for tick in 0..240usize {
+        step_and_check(&mut sim, 1, 25);
+        let key = format!("r423-k{:02}", tick % 16);
+        let target = if tick % 2 == 0 { 4 } else { survivors[0] };
+        let (st, _) = sim_get(&mut sim, &mut history, target, &key);
+        assert_eq!(
+            st, "200 OK",
+            "removed zombie node-{victim} caused transient {st} disruption on node-{target} at tick {tick}"
+        );
+    }
+
+    assert_eq!(
+        sim.engine(4).unwrap().control().raft_term(),
+        term_before,
+        "Raft §4.2.3: removed zombie node-{victim} must NEVER bump the healthy cluster's term"
+    );
+    assert_eq!(
+        sim.leader_id(),
+        Some(leader_before),
+        "Raft §4.2.3: removed zombie node-{victim} must NEVER force the healthy leader to step down"
+    );
+    history
+        .check()
+        .expect("Raft §4.2.3 history must be linearizable");
+}

@@ -58,6 +58,8 @@ use crate::{
 const MAX_RECENT_EVENTS: usize = 128;
 const JOIN_REQUEST_INTERVAL_NS: u64 = 350_000_000;
 const MAX_REASSEMBLY_BYTES: usize = 4 * 1024 * 1024;
+const RAFT_ELECTION_TIMEOUT_MIN_MS: u64 = 400;
+const RAFT_ELECTION_TIMEOUT_MIN_NS: u64 = RAFT_ELECTION_TIMEOUT_MIN_MS * 1_000_000;
 const MAX_INFLIGHT_REASSEMBLIES: usize = 32;
 
 /// Live runtime telemetry supplied by the host kernel/runtime when rendering
@@ -195,6 +197,10 @@ pub struct ClusterControlPlane {
     voter_contacts: BTreeMap<u32, (u64, u64)>,
     leader_barrier_index: Option<(u64, u64)>,
     last_leader_contact_ns: Option<(u64, u64)>,
+    /// Timestamp of the last valid leader RPC (`AppendEntries` or `InstallSnapshot`)
+    /// at `current_term`, used exclusively for Raft §4.2.3 disruptive-`RequestVote`
+    /// suppression without relaxing `last_leader_contact_ns` read/write fencing.
+    last_raft_leader_rx_ns: Option<(u64, u64)>,
     last_quorum_lease_valid: bool,
     drains_in_flight: BTreeMap<u32, DrainTracking>,
     direct_inbound: BTreeMap<u32, InboundReassembly>,
@@ -350,7 +356,7 @@ impl ClusterControlPlane {
                     initial_voters.iter().map(|&id| (id, 1)).collect();
                 let sm = TopologyRaftSm::new(num_tablets, &init_nodes);
                 let raft_cfg = RaftConfig {
-                    election_timeout_min: Duration::from_millis(400),
+                    election_timeout_min: Duration::from_millis(RAFT_ELECTION_TIMEOUT_MIN_MS),
                     election_timeout_max: Duration::from_millis(800),
                     heartbeat_interval: Duration::from_millis(80),
                     max_entries_per_rpc: 16,
@@ -432,6 +438,7 @@ impl ClusterControlPlane {
             voter_contacts: BTreeMap::new(),
             leader_barrier_index: None,
             last_leader_contact_ns: None,
+            last_raft_leader_rx_ns: None,
             last_quorum_lease_valid: initial_quorum_valid,
             drains_in_flight: BTreeMap::new(),
             direct_inbound: BTreeMap::new(),
@@ -1893,6 +1900,41 @@ impl ClusterControlPlane {
                 last_log_term,
             } => {
                 self.learn_raft_peer_addr(candidate_id, from);
+                // Raft §4.2.3 (Disruptive servers): ignore `RequestVote` without
+                // updating term or stepping down when:
+                // 1. This server holds recent leader contact within
+                //    `election_timeout_min` (or is a healthy leader with active
+                //    majority quorum contact), OR
+                // 2. `candidate_id` has already been quarantined and removed from
+                //    the committed voter configuration.
+                let ignore_disruptive = match &self.topology {
+                    TopologyEngine::RaftCp(r) => {
+                        let cur_term = r.current_term();
+                        let removed_quarantined = !r.voters().contains(&candidate_id)
+                            && r.state_machine()
+                                .topology()
+                                .nodes()
+                                .get(&candidate_id)
+                                .is_some_and(|n| !n.active && n.quarantined_epoch.is_some());
+                        let recent_leader = match r.role() {
+                            RaftRole::Leader => self.has_leader_quorum_contact(now_ns),
+                            RaftRole::Follower => {
+                                r.leader_id().is_some()
+                                    && self.last_raft_leader_rx_ns.is_some_and(|(t, ts)| {
+                                        t == cur_term
+                                            && now_ns.saturating_sub(ts)
+                                                < RAFT_ELECTION_TIMEOUT_MIN_NS
+                                    })
+                            }
+                            RaftRole::Candidate => false,
+                        };
+                        removed_quarantined || recent_leader
+                    }
+                    _ => false,
+                };
+                if ignore_disruptive {
+                    return;
+                }
                 if let TopologyEngine::RaftCp(ref mut raft) = self.topology {
                     let acts = raft.on_request_vote(
                         term,
@@ -1941,10 +1983,11 @@ impl ClusterControlPlane {
                     if let TopologyEngine::RaftCp(ref r) = self.topology
                         && r.role() == RaftRole::Follower
                         && r.current_term() == term
-                        && !r.is_awaiting_snapshot()
-                        && r.last_applied() >= leader_commit
                     {
-                        self.last_leader_contact_ns = Some((term, now_ns));
+                        self.last_raft_leader_rx_ns = Some((term, now_ns));
+                        if !r.is_awaiting_snapshot() && r.last_applied() >= leader_commit {
+                            self.last_leader_contact_ns = Some((term, now_ns));
+                        }
                     }
                 }
             }
@@ -1987,6 +2030,12 @@ impl ClusterControlPlane {
                 if let TopologyEngine::RaftCp(ref mut raft) = self.topology {
                     let acts = raft.on_install_snapshot(term, leader_id, snapshot, raft_now);
                     self.process_raft_actions(acts, now_ns, out);
+                    if let TopologyEngine::RaftCp(ref r) = self.topology
+                        && r.role() == RaftRole::Follower
+                        && r.current_term() == term
+                    {
+                        self.last_raft_leader_rx_ns = Some((term, now_ns));
+                    }
                     // Intentionally do NOT refresh `last_leader_contact_ns` here:
                     // `InstallSnapshot` only restores up to `snapshot.last_included_index`,
                     // which may still lag `leader_commit`. The follow-up `AppendEntries`

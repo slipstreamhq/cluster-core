@@ -25,8 +25,8 @@ journal-core            = { git = "https://github.com/slipstreamhq/journal-core.
 quinn-proto             = { version = "0.11", default-features = false, features = ["rustls-ring"], optional = true }
 rustls                  = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-pki-types        = { version = "1.13", optional = true }
-s3-core                 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "78b2d44" }
-s3-tokio                = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "78b2d44" }
+s3-core                 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "0e43ea6" }
+s3-tokio                = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "0e43ea6" }
 tokio                   = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-rustls            = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
 

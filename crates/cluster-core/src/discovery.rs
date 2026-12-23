@@ -381,6 +381,37 @@ pub fn decode_bootstrap_record(raw: &[u8]) -> Option<(Vec<u32>, SocketAddr)> {
     Some((voters, control_addr?))
 }
 
+/// Selects a deterministic, sorted initial Raft voter list of size `bootstrap_expect`
+/// from fresh [`MembershipManifestEntry`] records (always including `self_node_id`),
+/// returning `None` until at least `bootstrap_expect.max(1)` live distinct nodes exist.
+#[must_use]
+pub fn select_bootstrap_voters(
+    entries: &[MembershipManifestEntry],
+    self_node_id: u32,
+    bootstrap_expect: usize,
+    now_unix_secs: u64,
+    ttl_secs: u64,
+) -> Option<Vec<u32>> {
+    let target = bootstrap_expect.max(1);
+    let mut ids = BTreeSet::new();
+    if self_node_id > 0 {
+        ids.insert(self_node_id);
+    }
+    for entry in entries {
+        if entry.node_id == 0 {
+            continue;
+        }
+        if ttl_secs > 0 && now_unix_secs.saturating_sub(entry.updated_unix_secs) > ttl_secs {
+            continue;
+        }
+        ids.insert(entry.node_id);
+    }
+    if ids.len() < target {
+        return None;
+    }
+    Some(ids.into_iter().take(target).collect())
+}
+
 /// Filters fresh, non-self [`MembershipManifestEntry`] records into deduplicated
 /// [`SeedPeer`]s bounded by [`MAX_DISCOVERED_SEEDS`].
 #[must_use]
@@ -1101,6 +1132,24 @@ impl ClusterBootConfig {
     #[must_use]
     pub fn s3_enabled(&self) -> bool {
         !self.s3_endpoint.is_empty() && !self.s3_bucket.is_empty()
+    }
+
+    /// Returns `true` when dynamic S3 membership manifest discovery is enabled.
+    #[must_use]
+    pub fn s3_discovery_enabled(&self) -> bool {
+        self.s3_enabled() && (self.discovery_s3_prefix.is_some() || self.bootstrap_expect > 0)
+    }
+
+    /// Effective S3 prefix holding `node-<id>.txt` membership manifests.
+    #[must_use]
+    pub fn effective_discovery_prefix(&self) -> String {
+        membership_prefix(&self.cluster_name, self.discovery_s3_prefix.as_deref())
+    }
+
+    /// Effective S3 key holding the atomic `If-None-Match: *` `bootstrap.lock` record.
+    #[must_use]
+    pub fn effective_bootstrap_lock_key(&self) -> String {
+        bootstrap_lock_key(&self.cluster_name, self.discovery_s3_prefix.as_deref())
     }
 }
 

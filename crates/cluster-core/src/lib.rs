@@ -41,7 +41,7 @@ pub use crate::{
         StaticSeedDiscovery, TlsBootMaterial, bootstrap_lock_key, decode_base64_bounded,
         decode_bootstrap_record, decode_membership_entry, encode_bootstrap_record,
         encode_membership_entry, filter_live_seed_peers, membership_object_key, membership_prefix,
-        parse_seed_peer, resolve_advertise_addr,
+        parse_seed_peer, resolve_advertise_addr, select_bootstrap_voters,
     },
     handoff::{
         HandoffArtifact, HandoffSource, InMemoryRaftPersistence, PersistenceError,

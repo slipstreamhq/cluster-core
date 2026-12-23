@@ -122,6 +122,11 @@ async fn spawn_mock_s3(bind_ip: IpAddr) -> (SocketAddr, Arc<Mutex<BTreeMap<Strin
                 let method = head.method.to_owned();
                 let path = head.path.to_owned();
                 let raw_path = head.raw_path.to_owned();
+                let if_none_match_star = head.headers_raw.lines().any(|ln| {
+                    ln.split_once(':').is_some_and(|(k, v)| {
+                        k.trim().eq_ignore_ascii_case("if-none-match") && v.trim() == "*"
+                    })
+                });
                 let mut body = buf.split_off(hdr_end + 4);
                 while body.len() < clen {
                     let Ok(n) = stream.read(&mut tmp).await else {
@@ -137,9 +142,26 @@ async fn spawn_mock_s3(bind_ip: IpAddr) -> (SocketAddr, Arc<Mutex<BTreeMap<Strin
                 let key = path.trim_start_matches('/').to_owned();
                 let mut wire = Vec::new();
                 if method == "PUT" {
-                    st.lock().await.insert(key, body);
+                    let mut guard = st.lock().await;
+                    if if_none_match_star && guard.contains_key(&key) {
+                        encode_response(
+                            "412 Precondition Failed",
+                            "application/xml",
+                            b"<Error><Code>PreconditionFailed</Code><Message>object exists</Message></Error>",
+                            false,
+                            None,
+                            &mut wire,
+                        );
+                    } else {
+                        guard.insert(key, body);
+                        wire.extend_from_slice(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"mock-etag\"\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                } else if method == "DELETE" {
+                    st.lock().await.remove(&key);
                     wire.extend_from_slice(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"mock-etag\"\r\nConnection: close\r\n\r\n",
+                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     );
                 } else if method == "GET" && raw_path.contains("list-type=2") {
                     let prefix = raw_path
@@ -765,4 +787,132 @@ async fn tokio_quic_mux_rejects_untrusted_ca_and_disallowed_cidr() {
 
     rogue.shutdown().await;
     node1.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tokio_ipv6_dynamic_s3_discovery_cold_boot_and_elastic_scale_out_scale_in() {
+    let bind_ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let (s3_addr, s3_store) = spawn_mock_s3(bind_ip).await;
+    let s3_endpoint = format!("http://{s3_addr}");
+
+    let make_elastic_cfg = |id: u32, az: &str| {
+        let boot = ClusterBootConfig {
+            cluster_name: String::from("elastic-v6"),
+            node_id: Some(id),
+            az: String::from(az),
+            num_tablets: 12,
+            swim_port: 0,
+            raft_port: 0,
+            mux_port: Some(0),
+            app_port: 0,
+            admin: AdminConfig::dedicated(0, "/_glommio"),
+            // ZERO hardcoded initial_voters and ZERO hardcoded seeds!
+            initial_voters: Vec::new(),
+            seeds: Vec::new(),
+            s3_endpoint: s3_endpoint.clone(),
+            s3_bucket: String::from("elastic-bkt"),
+            s3_path_style: true,
+            discovery_s3_prefix: Some(String::from("clusters/elastic-v6/discovery/peers")),
+            bootstrap_expect: 3,
+            ..ClusterBootConfig::default()
+        };
+        TokioHostConfig::new(boot, bind_ip)
+            .with_transport(TokioTransportKind::TcpMux)
+            .with_discovery_poll_interval(Duration::from_millis(120))
+            .with_discovery_bootstrap_timeout(Duration::from_secs(10))
+    };
+
+    // Cold-boot 3 nodes concurrently over IPv6 `[::1]` racing S3 `If-None-Match: *` bootstrap.lock!
+    let (n1, n2, n3) = tokio::try_join!(
+        spawn_tokio_cluster_node(KvApp, make_elastic_cfg(1, "az-a")),
+        spawn_tokio_cluster_node(KvApp, make_elastic_cfg(2, "az-b")),
+        spawn_tokio_cluster_node(KvApp, make_elastic_cfg(3, "az-c")),
+    )
+    .expect("3-node IPv6 elastic cold boot");
+
+    // Verify atomic bootstrap.lock was written to S3.
+    {
+        let guard = s3_store.lock().await;
+        assert!(
+            guard.contains_key("elastic-bkt/clusters/elastic-v6/discovery/peers/bootstrap.lock"),
+            "bootstrap.lock must exist in S3: keys={:?}",
+            guard.keys().collect::<Vec<_>>()
+        );
+    }
+
+    // Wait for 3-node Raft leader election and full tablet assignment.
+    let deadline = time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let mut leader_ok = false;
+        for h in [&n1, &n2, &n3] {
+            if let Some(snap) = fetch_inspect(h.admin_addr().unwrap()).await
+                && snap.raft.leader_id.is_some()
+                && snap.members.iter().filter(|m| m.status == "Alive").count() == 3
+                && snap.tablets.len() == 12
+            {
+                leader_ok = true;
+                break;
+            }
+        }
+        if leader_ok {
+            break;
+        }
+        assert!(
+            time::Instant::now() < deadline,
+            "3-node IPv6 elastic cluster did not elect leader"
+        );
+        time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Write KV data before 4th-node scale-out.
+    for i in 0..8 {
+        let path = format!("/kv/ekey-{i}");
+        let (st, _) = http_call(n1.app_addr(), "PUT", &path, format!("eval-{i}").as_bytes()).await;
+        assert_eq!(st, 200, "PUT {path} failed");
+    }
+
+    // Scale out 3 -> 4 with the EXACT SAME empty seeds / empty initial_voters config!
+    let n4 = spawn_tokio_cluster_node(KvApp, make_elastic_cfg(4, "az-d"))
+        .await
+        .expect("4th node elastic scale-out");
+
+    let join_deadline = time::Instant::now() + Duration::from_secs(12);
+    loop {
+        if let Some(snap) = fetch_inspect(n4.admin_addr().unwrap()).await {
+            let alive = snap.members.iter().filter(|m| m.status == "Alive").count();
+            let owned_by_4 = snap
+                .tablets
+                .iter()
+                .filter(|t| t.owner_node == 4 && t.state == "Active")
+                .count();
+            if alive == 4 && owned_by_4 > 0 {
+                break;
+            }
+        }
+        assert!(
+            time::Instant::now() < join_deadline,
+            "4th elastic node did not join cluster and receive tablets"
+        );
+        time::sleep(Duration::from_millis(120)).await;
+    }
+
+    // Verify transparent read through Node 4 returns all 8 keys.
+    for i in 0..8 {
+        let path = format!("/kv/ekey-{i}");
+        let (st, body) = http_call(n4.app_addr(), "GET", &path, b"").await;
+        assert_eq!(st, 200, "GET {path} via node 4 failed");
+        assert_eq!(body, format!("eval-{i}").as_bytes());
+    }
+
+    // Clean scale-in 4 -> 3: Node 4 must DELETE its S3 membership manifest on shutdown.
+    n4.shutdown().await;
+    let del_key = "elastic-bkt/clusters/elastic-v6/discovery/peers/node-0000000004.txt";
+    assert!(
+        !s3_store.lock().await.contains_key(del_key),
+        "clean shutdown must delete node 4 manifest from S3"
+    );
+
+    n3.shutdown().await;
+    n2.shutdown().await;
+    n1.shutdown().await;
 }

@@ -35,7 +35,10 @@ use std::{
 
 use cluster_core::{
     AppOutcome, AppRequest, AppResponse, ClusterAction, ClusterBootConfig, ClusterEngine,
-    ControlChannel, InboundControl, NodeRuntimeInfo, PartitionedApp, TransportCapabilities,
+    ControlChannel, InboundControl, MembershipManifestEntry, NodeRuntimeInfo, PartitionedApp,
+    SeedPeer, TransportCapabilities, decode_bootstrap_record, decode_membership_entry,
+    encode_bootstrap_record, encode_membership_entry, filter_live_seed_peers,
+    membership_object_key, select_bootstrap_voters,
 };
 use glommio_cluster_inspect::{AdminConfig, AdminMode, NvmeInspect};
 use http1_core::{
@@ -45,7 +48,7 @@ use http1_core::{
 use journal_core::{
     DEFAULT_MAX_FRAME_BYTES, RecoveryMode, encode_event_frame, encode_segment_header, scan_segment,
 };
-use s3_core::{ObjectStore, PutCondition, S3Client, S3CoreConfig};
+use s3_core::{ObjectStore, ObjectStoreError, PutCondition, S3Client, S3CoreConfig};
 use s3_tokio::{TokioS3Clock, TokioS3HttpClient, s3_client_tokio};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -67,6 +70,8 @@ const DEFAULT_TICK_INTERVAL: Duration = Duration::from_millis(20);
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
 const MAX_HTTP_HEAD_BYTES: usize = 16 * 1024;
+const DEFAULT_DISCOVERY_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const DEFAULT_DISCOVERY_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Configuration for hosting a [`ClusterEngine`] + [`PartitionedApp`] node on Tokio.
 #[derive(Clone, Debug)]
@@ -87,6 +92,10 @@ pub struct TokioHostConfig {
     pub http_timeout: Duration,
     /// Maximum accepted HTTP request/forwarded response body bytes (default `1 MiB`).
     pub max_http_body_bytes: usize,
+    /// Periodic S3 dynamic membership heartbeat & seed poll interval (default `2s`).
+    pub discovery_poll_interval: Duration,
+    /// Maximum wait for S3 `bootstrap_expect` peer convergence at cold boot (default `30s`).
+    pub discovery_bootstrap_timeout: Duration,
     /// Optional TLS 1.3 mTLS configuration for encrypting the app HTTP listener
     /// and transparent cross-node request forwarding (`https://`).
     #[cfg(feature = "tls")]
@@ -106,9 +115,25 @@ impl TokioHostConfig {
             tick_interval: DEFAULT_TICK_INTERVAL,
             http_timeout: DEFAULT_HTTP_TIMEOUT,
             max_http_body_bytes: DEFAULT_MAX_HTTP_BODY_BYTES,
+            discovery_poll_interval: DEFAULT_DISCOVERY_POLL_INTERVAL,
+            discovery_bootstrap_timeout: DEFAULT_DISCOVERY_BOOTSTRAP_TIMEOUT,
             #[cfg(feature = "tls")]
             app_tls: None,
         }
+    }
+
+    /// Overrides the periodic S3 dynamic membership poll interval.
+    #[must_use]
+    pub const fn with_discovery_poll_interval(mut self, interval: Duration) -> Self {
+        self.discovery_poll_interval = interval;
+        self
+    }
+
+    /// Overrides the cold-boot S3 `bootstrap_expect` timeout.
+    #[must_use]
+    pub const fn with_discovery_bootstrap_timeout(mut self, timeout: Duration) -> Self {
+        self.discovery_bootstrap_timeout = timeout;
+        self
     }
 
     /// Selects the control-plane transport (`Udp`, `TcpMux`, `MtlsMux`, or `QuicMux`).
@@ -403,7 +428,24 @@ enum CoordinatorEvent {
         ok: bool,
         error: Option<String>,
     },
+    DiscoveredSeeds(Vec<SeedPeer>),
 }
+
+#[derive(Clone)]
+struct S3DiscoveryConfig {
+    cluster_name: String,
+    custom_prefix: Option<String>,
+    node_id: u32,
+    node_epoch: u64,
+    az: String,
+    control_addr: SocketAddr,
+    app_addr: SocketAddr,
+    ttl_secs: u64,
+    bootstrap_expect: usize,
+    poll_interval: Duration,
+}
+
+type BootstrapDiscoveryResult = Result<(Vec<u32>, Vec<SeedPeer>), String>;
 
 enum S3Job {
     Put {
@@ -415,6 +457,10 @@ enum S3Job {
     Hydrate {
         tablet_id: u32,
         prefix: String,
+    },
+    BootstrapDiscovery {
+        timeout: Duration,
+        reply: oneshot::Sender<BootstrapDiscoveryResult>,
     },
 }
 
@@ -496,6 +542,93 @@ where
         .node_epoch
         .or(cfg.boot.node_epoch)
         .unwrap_or_else(|| now_unix.max(1));
+    let resolved_node_id = cfg.boot.resolve_node_id(cfg.bind_ip);
+    let service_name = String::from(app.service_name());
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<CoordinatorEvent>();
+    let mut tasks = transport.take_tasks();
+    let transport = Arc::new(transport);
+
+    // Optional S3 worker backed by `s3-tokio` (also drives dynamic S3 membership discovery).
+    let discovery_cfg = cfg.boot.s3_discovery_enabled().then(|| S3DiscoveryConfig {
+        cluster_name: cfg.boot.cluster_name.clone(),
+        custom_prefix: cfg.boot.discovery_s3_prefix.clone(),
+        node_id: resolved_node_id,
+        node_epoch,
+        az: cfg.boot.az.clone(),
+        control_addr: swim_addr,
+        app_addr,
+        ttl_secs: cfg.boot.discovery_ttl.as_secs().max(1),
+        bootstrap_expect: cfg.boot.bootstrap_expect.max(1) as usize,
+        poll_interval: cfg.discovery_poll_interval.max(Duration::from_millis(50)),
+    });
+
+    let s3_tx = if cfg.boot.s3_enabled() {
+        let s3_cfg = S3CoreConfig::new(
+            cfg.boot.s3_endpoint.clone(),
+            cfg.boot.s3_bucket.clone(),
+            cfg.boot
+                .s3_static_access_key
+                .clone()
+                .unwrap_or_else(|| String::from("local")),
+            cfg.boot
+                .s3_static_secret_key
+                .clone()
+                .unwrap_or_else(|| String::from("local")),
+        )
+        .with_region(cfg.boot.s3_region.clone())
+        .with_virtual_host_style(!cfg.boot.s3_path_style);
+        let client = s3_client_tokio(s3_cfg)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("s3 config: {e}")))?;
+        let (tx, rx) = mpsc::unbounded_channel::<S3Job>();
+        let handle = tokio::runtime::Handle::current();
+        let ev_tx_s3 = ev_tx.clone();
+        let shutdown_s3 = shutdown_rx.clone();
+        let disc_bg = discovery_cfg.clone();
+        tasks.push(tokio::task::spawn_blocking(move || {
+            let local = tokio::task::LocalSet::new();
+            handle.block_on(local.run_until(s3_worker_loop(
+                client,
+                rx,
+                ev_tx_s3,
+                shutdown_s3,
+                disc_bg,
+            )));
+        }));
+        Some(tx)
+    } else {
+        None
+    };
+
+    // Perform atomic S3 bootstrap voter election (`If-None-Match: *`) & seed discovery
+    // before instantiating `ClusterEngine` when dynamic S3 discovery is enabled.
+    if discovery_cfg.is_some()
+        && (cfg.boot.initial_voters.is_empty() || cfg.boot.seeds.is_empty())
+        && let Some(ref tx) = s3_tx
+    {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _ = tx.send(S3Job::BootstrapDiscovery {
+            timeout: cfg.discovery_bootstrap_timeout,
+            reply: reply_tx,
+        });
+        let (voters, discovered_seeds) = reply_rx
+            .await
+            .map_err(|_| io::Error::other("s3 discovery worker terminated during bootstrap"))?
+            .map_err(io::Error::other)?;
+        if cfg.boot.initial_voters.is_empty() {
+            cfg.boot.initial_voters = voters;
+        }
+        for seed in discovered_seeds {
+            if !cfg
+                .boot
+                .seeds
+                .iter()
+                .any(|s| s.node_id == seed.node_id && s.swim_addr == seed.swim_addr)
+            {
+                cfg.boot.seeds.push(seed);
+            }
+        }
+    }
 
     let mut engine = ClusterEngine::<A::Partition>::new(
         cfg.boot.clone(),
@@ -505,11 +638,6 @@ where
         0,
     );
     let node_id = engine.node_id();
-    let service_name = String::from(app.service_name());
-
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<CoordinatorEvent>();
-    let mut tasks = transport.take_tasks();
-    let transport = Arc::new(transport);
 
     // Bridge inbound control transport frames into the coordinator channel.
     {
@@ -538,37 +666,6 @@ where
             }
         }));
     }
-
-    // Optional S3 worker backed by `s3-tokio`.
-    let s3_tx = if cfg.boot.s3_enabled() {
-        let s3_cfg = S3CoreConfig::new(
-            cfg.boot.s3_endpoint.clone(),
-            cfg.boot.s3_bucket.clone(),
-            cfg.boot
-                .s3_static_access_key
-                .clone()
-                .unwrap_or_else(|| String::from("local")),
-            cfg.boot
-                .s3_static_secret_key
-                .clone()
-                .unwrap_or_else(|| String::from("local")),
-        )
-        .with_region(cfg.boot.s3_region.clone())
-        .with_virtual_host_style(!cfg.boot.s3_path_style);
-        let client = s3_client_tokio(s3_cfg)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("s3 config: {e}")))?;
-        let (tx, rx) = mpsc::unbounded_channel::<S3Job>();
-        let handle = tokio::runtime::Handle::current();
-        let ev_tx_s3 = ev_tx.clone();
-        let shutdown_s3 = shutdown_rx.clone();
-        tasks.push(tokio::task::spawn_blocking(move || {
-            let local = tokio::task::LocalSet::new();
-            handle.block_on(local.run_until(s3_worker_loop(client, rx, ev_tx_s3, shutdown_s3)));
-        }));
-        Some(tx)
-    } else {
-        None
-    };
 
     // App HTTP (or HTTPS/mTLS) listener (+ shared admin routes when enabled).
     let shared_admin = matches!(cfg.boot.admin.mode, AdminMode::SharedPort);
@@ -746,6 +843,9 @@ where
                             error,
                             now_ns,
                         ),
+                        CoordinatorEvent::DiscoveredSeeds(seeds) => {
+                            engine.ingest_discovered_seeds(&seeds, now_ns)
+                        }
                     };
 
                     if !actions.is_empty() {
@@ -842,102 +942,260 @@ async fn execute_actions(
     }
 }
 
+async fn s3_publish_self_manifest(
+    client: &S3Client<TokioS3HttpClient, TokioS3Clock>,
+    disc: &S3DiscoveryConfig,
+) {
+    let key = membership_object_key(
+        &disc.cluster_name,
+        disc.custom_prefix.as_deref(),
+        disc.node_id,
+    );
+    let entry = MembershipManifestEntry {
+        node_id: disc.node_id,
+        node_epoch: disc.node_epoch,
+        az: disc.az.clone(),
+        control_addr: disc.control_addr,
+        app_addr: disc.app_addr,
+        updated_unix_secs: unix_now_secs(),
+    };
+    let _ = client
+        .put(&key, encode_membership_entry(&entry), PutCondition::Overwrite)
+        .await;
+}
+
+async fn s3_read_peer_manifests(
+    client: &S3Client<TokioS3HttpClient, TokioS3Clock>,
+    disc: &S3DiscoveryConfig,
+) -> Vec<MembershipManifestEntry> {
+    let prefix = cluster_core::membership_prefix(&disc.cluster_name, disc.custom_prefix.as_deref());
+    let Ok(objs) = client.list_prefix(&prefix).await else {
+        return Vec::new();
+    };
+    let mut entries = Vec::with_capacity(objs.len());
+    for obj in objs {
+        if let Ok(got) = client.get(&obj.key).await
+            && let Some(entry) = decode_membership_entry(&got.bytes)
+        {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
+async fn s3_run_bootstrap_discovery(
+    client: &S3Client<TokioS3HttpClient, TokioS3Clock>,
+    disc: &S3DiscoveryConfig,
+    timeout: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(Vec<u32>, Vec<SeedPeer>), String> {
+    let lock_key =
+        cluster_core::bootstrap_lock_key(&disc.cluster_name, disc.custom_prefix.as_deref());
+    let deadline = Instant::now() + timeout;
+    loop {
+        if *shutdown.borrow() {
+            return Err(String::from("shutdown during S3 bootstrap discovery"));
+        }
+        s3_publish_self_manifest(client, disc).await;
+        let now_secs = unix_now_secs();
+        let entries = s3_read_peer_manifests(client, disc).await;
+        let mut live_seeds =
+            filter_live_seed_peers(&entries, disc.node_id, now_secs, disc.ttl_secs);
+
+        match client.get(&lock_key).await {
+            Ok(got) => {
+                if let Some((voters, boot_addr)) = decode_bootstrap_record(&got.bytes) {
+                    if boot_addr != disc.control_addr
+                        && !live_seeds.iter().any(|s| s.swim_addr == boot_addr)
+                    {
+                        let boot_id = voters.first().copied().unwrap_or(0);
+                        live_seeds.push(SeedPeer {
+                            node_id: boot_id,
+                            swim_addr: boot_addr,
+                        });
+                    }
+                    return Ok((voters, live_seeds));
+                }
+            }
+            Err(ObjectStoreError::NotFound(_)) => {
+                if let Some(voters) = select_bootstrap_voters(
+                    &entries,
+                    disc.node_id,
+                    disc.bootstrap_expect,
+                    now_secs,
+                    disc.ttl_secs,
+                ) {
+                    let payload = encode_bootstrap_record(&voters, disc.control_addr);
+                    match client
+                        .put(&lock_key, payload, PutCondition::IfNotExists)
+                        .await
+                    {
+                        Ok(_) => return Ok((voters, live_seeds)),
+                        Err(ObjectStoreError::PreconditionFailed { .. }) => {
+                            // Another node won the atomic CAS race; read their lock next pass.
+                            continue;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out after {}ms waiting for S3 bootstrap_expect={} peers",
+                timeout.as_millis(),
+                disc.bootstrap_expect
+            ));
+        }
+        let step = disc.poll_interval.min(Duration::from_millis(150));
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return Err(String::from("shutdown during S3 bootstrap discovery"));
+                }
+            }
+            _ = time::sleep(step) => {}
+        }
+    }
+}
+
 async fn s3_worker_loop(
     client: S3Client<TokioS3HttpClient, TokioS3Clock>,
     mut rx: mpsc::UnboundedReceiver<S3Job>,
     ev_tx: mpsc::UnboundedSender<CoordinatorEvent>,
     mut shutdown: watch::Receiver<bool>,
+    discovery: Option<S3DiscoveryConfig>,
 ) {
+    let poll_every = discovery
+        .as_ref()
+        .map_or(Duration::from_secs(3600), |d| d.poll_interval);
+    let mut disc_ticker = time::interval(poll_every);
+    disc_ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    let mut bootstrap_done = discovery.is_none();
+
     loop {
-        let job = tokio::select! {
+        tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     break;
                 }
-                continue;
+            }
+            _ = disc_ticker.tick(), if discovery.is_some() && bootstrap_done => {
+                if let Some(ref disc) = discovery {
+                    s3_publish_self_manifest(&client, disc).await;
+                    let entries = s3_read_peer_manifests(&client, disc).await;
+                    let seeds = filter_live_seed_peers(
+                        &entries,
+                        disc.node_id,
+                        unix_now_secs(),
+                        disc.ttl_secs,
+                    );
+                    if !seeds.is_empty() && ev_tx.send(CoordinatorEvent::DiscoveredSeeds(seeds)).is_err() {
+                        break;
+                    }
+                }
             }
             job = rx.recv() => {
                 let Some(job) = job else {
                     break;
                 };
-                job
-            }
-        };
-
-        let started = Instant::now();
-        match job {
-            S3Job::Put {
-                tablet_id,
-                key,
-                bytes,
-                for_drain_epoch,
-            } => {
-                let len = bytes.len() as u64;
-                let res = client.put(&key, bytes, PutCondition::Overwrite).await;
-                let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-                let ev = match res {
-                    Ok(meta) => CoordinatorEvent::S3PutDone {
+                let started = Instant::now();
+                match job {
+                    S3Job::BootstrapDiscovery { timeout, reply } => {
+                        let res = if let Some(ref disc) = discovery {
+                            s3_run_bootstrap_discovery(&client, disc, timeout, &mut shutdown).await
+                        } else {
+                            Err(String::from("S3 discovery not configured"))
+                        };
+                        bootstrap_done = true;
+                        let _ = reply.send(res);
+                    }
+                    S3Job::Put {
                         tablet_id,
                         key,
-                        etag: Some(meta.etag),
-                        bytes: len,
-                        latency_ms,
+                        bytes,
                         for_drain_epoch,
-                        ok: true,
-                        error: None,
-                    },
-                    Err(err) => CoordinatorEvent::S3PutDone {
-                        tablet_id,
-                        key,
-                        etag: None,
-                        bytes: len,
-                        latency_ms,
-                        for_drain_epoch,
-                        ok: false,
-                        error: Some(err.to_string()),
-                    },
-                };
-                if ev_tx.send(ev).is_err() {
-                    break;
-                }
-            }
-            S3Job::Hydrate { tablet_id, prefix } => {
-                let res = hydrate_latest(&client, &prefix).await;
-                let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-                let ev = match res {
-                    Ok(Some((key, etag, data))) => CoordinatorEvent::S3HydrateDone {
-                        tablet_id,
-                        key: Some(key),
-                        etag: Some(etag),
-                        snapshot_bytes: Some(data),
-                        latency_ms,
-                        ok: true,
-                        error: None,
-                    },
-                    Ok(None) => CoordinatorEvent::S3HydrateDone {
-                        tablet_id,
-                        key: None,
-                        etag: None,
-                        snapshot_bytes: None,
-                        latency_ms,
-                        ok: true,
-                        error: None,
-                    },
-                    Err(err) => CoordinatorEvent::S3HydrateDone {
-                        tablet_id,
-                        key: None,
-                        etag: None,
-                        snapshot_bytes: None,
-                        latency_ms,
-                        ok: false,
-                        error: Some(err),
-                    },
-                };
-                if ev_tx.send(ev).is_err() {
-                    break;
+                    } => {
+                        let len = bytes.len() as u64;
+                        let res = client.put(&key, bytes, PutCondition::Overwrite).await;
+                        let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                        let ev = match res {
+                            Ok(meta) => CoordinatorEvent::S3PutDone {
+                                tablet_id,
+                                key,
+                                etag: Some(meta.etag),
+                                bytes: len,
+                                latency_ms,
+                                for_drain_epoch,
+                                ok: true,
+                                error: None,
+                            },
+                            Err(err) => CoordinatorEvent::S3PutDone {
+                                tablet_id,
+                                key,
+                                etag: None,
+                                bytes: len,
+                                latency_ms,
+                                for_drain_epoch,
+                                ok: false,
+                                error: Some(err.to_string()),
+                            },
+                        };
+                        if ev_tx.send(ev).is_err() {
+                            break;
+                        }
+                    }
+                    S3Job::Hydrate { tablet_id, prefix } => {
+                        let res = hydrate_latest(&client, &prefix).await;
+                        let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                        let ev = match res {
+                            Ok(Some((key, etag, data))) => CoordinatorEvent::S3HydrateDone {
+                                tablet_id,
+                                key: Some(key),
+                                etag: Some(etag),
+                                snapshot_bytes: Some(data),
+                                latency_ms,
+                                ok: true,
+                                error: None,
+                            },
+                            Ok(None) => CoordinatorEvent::S3HydrateDone {
+                                tablet_id,
+                                key: None,
+                                etag: None,
+                                snapshot_bytes: None,
+                                latency_ms,
+                                ok: true,
+                                error: None,
+                            },
+                            Err(err) => CoordinatorEvent::S3HydrateDone {
+                                tablet_id,
+                                key: None,
+                                etag: None,
+                                snapshot_bytes: None,
+                                latency_ms,
+                                ok: false,
+                                error: Some(err),
+                            },
+                        };
+                        if ev_tx.send(ev).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         }
+    }
+
+    // Best-effort clean deregistration from S3 discovery on graceful shutdown.
+    if let Some(ref disc) = discovery {
+        let key = membership_object_key(
+            &disc.cluster_name,
+            disc.custom_prefix.as_deref(),
+            disc.node_id,
+        );
+        let _ = client.delete(&key).await;
     }
 }
 

@@ -1343,3 +1343,114 @@ fn jepsen_dst_disruptive_removed_server_cannot_disrupt_quorum() {
         .check()
         .expect("Raft §4.2.3 history must be linearizable");
 }
+
+// ---------------------------------------------------------------------------
+// 10. Multi-Core AP Shard Corrupt CRC32C S3 Hydration Fail-Closed Regression
+// ---------------------------------------------------------------------------
+
+#[test]
+fn jepsen_multicore_ap_corrupt_s3_hydrate_fails_closed_and_retries() {
+    use cluster_core::{ClusterAction, ClusterEngine, KvPartition, LocalShardEngine, TabletStore};
+
+    let cfg = ClusterBootConfig {
+        cluster_name: String::from("mc-corrupt-s3"),
+        node_id: Some(1),
+        num_shards: 2,
+        num_tablets: 4,
+        initial_voters: vec![1],
+        s3_endpoint: String::from("http://127.0.0.1:9000"),
+        s3_bucket: String::from("bkt"),
+        ..Default::default()
+    };
+    let mut engine = ClusterEngine::<KvPartition>::new(
+        cfg,
+        IpAddr::V4(Ipv4Addr::new(10, 0, 42, 11)),
+        1,
+        None,
+        0,
+    )
+    .with_local_shards(2);
+
+    // Build a valid CRC32C snapshot for AP tablet 1 (`1 % 2 == 1 -> core 1`),
+    // then flip a byte in the middle to corrupt its CRC32C.
+    let mut src_store = TabletStore::<KvPartition>::new();
+    src_store.put(1, String::from("k1"), b"good-value".to_vec());
+    let (_, good_blob) = src_store.encode_tablet_snapshot(1);
+    let mut bad_blob = good_blob.clone();
+    let mid = bad_blob.len() / 2;
+    bad_blob[mid] ^= 0xFF;
+
+    // 1. Corrupt S3 hydration for AP tablet 1 MUST fail closed on Core 0:
+    //    never clear `hydrating`, never emit `InstallShardSnapshot`, schedule retry!
+    let acts_bad = engine.on_s3_hydrate_complete(
+        1,
+        Some(String::from("tablet-0001/snap.bin")),
+        Some(String::from("etag-bad")),
+        Some(bad_blob.clone()),
+        10,
+        true,
+        None,
+        1_000_000_000,
+    );
+    assert!(
+        engine.is_tablet_hydrating(1),
+        "AP tablet 1 MUST remain hydrating after corrupt CRC32C S3 payload"
+    );
+    assert!(
+        !acts_bad
+            .iter()
+            .any(|a| matches!(a, ClusterAction::InstallShardSnapshot { tablet_id: 1, .. })),
+        "Core 0 must NEVER emit InstallShardSnapshot for a corrupt CRC32C payload"
+    );
+
+    // Also verify ShardEngine itself fails closed if handed a corrupt blob directly.
+    let topo = engine.export_shard_topology();
+    assert!(topo.hydrating_tablets.contains(&1));
+    let mut ap_shard = LocalShardEngine::<KvPartition>::new(1, 2, topo);
+    assert!(
+        ap_shard
+            .install_tablet_snapshot(1, Some(&bad_blob), None, None, 1_000_000_000)
+            .is_err()
+    );
+    assert!(
+        ap_shard.topology().hydrating_tablets.contains(&1),
+        "ShardEngine must keep tablet 1 hydrating when install_tablet_snapshot fails"
+    );
+
+    // 2. Retry fires after 250ms backoff!
+    let retry_acts = engine.tick(1_300_000_000);
+    assert!(
+        retry_acts
+            .iter()
+            .any(|a| matches!(a, ClusterAction::S3HydrateTablet { tablet_id: 1, .. })),
+        "Core 0 must re-emit S3HydrateTablet after 250ms backoff"
+    );
+
+    // 3. Valid S3 snapshot arrives -> Core 0 clears hydrating & emits InstallShardSnapshot!
+    let acts_good = engine.on_s3_hydrate_complete(
+        1,
+        Some(String::from("tablet-0001/snap.bin")),
+        Some(String::from("etag-good")),
+        Some(good_blob.clone()),
+        10,
+        true,
+        None,
+        1_350_000_000,
+    );
+    assert!(!engine.is_tablet_hydrating(1));
+    assert!(
+        acts_good
+            .iter()
+            .any(|a| matches!(a, ClusterAction::InstallShardSnapshot { target_core: 1, tablet_id: 1, .. }))
+    );
+    let (lsn, items) = ap_shard
+        .install_tablet_snapshot(1, Some(&good_blob), None, None, 1_350_000_000)
+        .expect("valid snapshot installs cleanly on AP shard");
+    assert_eq!(lsn, 1);
+    assert_eq!(items, 1);
+    assert!(!ap_shard.topology().hydrating_tablets.contains(&1));
+    assert_eq!(
+        ap_shard.store().get(1, "k1"),
+        Some(b"good-value".as_slice())
+    );
+}

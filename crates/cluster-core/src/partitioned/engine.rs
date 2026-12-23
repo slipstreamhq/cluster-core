@@ -772,18 +772,37 @@ impl<P: PartitionState> ClusterEngine<P> {
                     t.last_checkpoint_ns = now_ns;
                 }
             } else {
-                let m = self.remote_shard_meta.entry(tablet_id).or_default();
-                m.hydrating = false;
-                m.last_checkpoint_ns = now_ns;
-                m.last_s3_key = key.clone();
-                m.last_s3_etag = etag.clone();
-                out.push(ClusterAction::InstallShardSnapshot {
-                    target_core: core_idx,
-                    tablet_id,
-                    raw_snapshot: snapshot_bytes,
-                    s3_key: key,
-                    s3_etag: etag,
-                });
+                let valid = match snapshot_bytes.as_deref() {
+                    Some(raw) => match TabletStore::<P>::validate_tablet_snapshot(raw) {
+                        Ok(_) => true,
+                        Err(err) => {
+                            need_retry = true;
+                            self.control.record_event(
+                                now_ns,
+                                "s3_hydrate_err",
+                                format!(
+                                    "tablet-{tablet_id} (core-{core_idx}) snapshot decode error (retrying): {err}"
+                                ),
+                            );
+                            false
+                        }
+                    },
+                    None => true,
+                };
+                if valid {
+                    let m = self.remote_shard_meta.entry(tablet_id).or_default();
+                    m.hydrating = false;
+                    m.last_checkpoint_ns = now_ns;
+                    m.last_s3_key = key.clone();
+                    m.last_s3_etag = etag.clone();
+                    out.push(ClusterAction::InstallShardSnapshot {
+                        target_core: core_idx,
+                        tablet_id,
+                        raw_snapshot: snapshot_bytes,
+                        s3_key: key,
+                        s3_etag: etag,
+                    });
+                }
             }
         }
         if need_retry {

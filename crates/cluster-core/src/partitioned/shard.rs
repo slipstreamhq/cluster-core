@@ -248,6 +248,9 @@ impl<P: PartitionState> LocalShardEngine<P> {
     }
 
     /// Installs a hydrated snapshot (or clears hydration when `raw_snapshot` is `None`).
+    ///
+    /// Fails closed: `hydrating_tablets` is ONLY cleared after CRC32C verification
+    /// and partition decode succeed.
     pub fn install_tablet_snapshot(
         &mut self,
         tablet_id: u32,
@@ -256,12 +259,12 @@ impl<P: PartitionState> LocalShardEngine<P> {
         s3_etag: Option<String>,
         now_ns: u64,
     ) -> Result<(u64, u64), &'static str> {
-        self.topology.hydrating_tablets.remove(&tablet_id);
         match raw_snapshot {
             Some(raw) => {
                 let lsn = self
                     .store
                     .install_tablet_snapshot(tablet_id, raw, s3_key, s3_etag, now_ns)?;
+                self.topology.hydrating_tablets.remove(&tablet_id);
                 let items = self
                     .store
                     .get_tablet(tablet_id)
@@ -269,6 +272,7 @@ impl<P: PartitionState> LocalShardEngine<P> {
                 Ok((lsn, items))
             }
             None => {
+                self.topology.hydrating_tablets.remove(&tablet_id);
                 let t = self.store.tablet_mut(tablet_id);
                 t.hydrating = false;
                 t.last_checkpoint_ns = now_ns;

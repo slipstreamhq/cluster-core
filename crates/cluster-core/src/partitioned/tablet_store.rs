@@ -177,6 +177,16 @@ impl<P: PartitionState> TabletStore<P> {
         (lsn, out)
     }
 
+    /// Validates the CRC32C frame and partition payload of `raw_snapshot`
+    /// without mutating local state (used by Core 0 before forwarding an S3
+    /// snapshot to a sibling RSS core so corrupt blobs fail closed and retry).
+    pub fn validate_tablet_snapshot(raw_snapshot: &[u8]) -> Result<u64, &'static str> {
+        let decoded = decode_snapshot(raw_snapshot, MAX_TABLET_SNAPSHOT_BYTES)
+            .map_err(|_| "corrupt tablet snapshot CRC32C")?;
+        let _ = P::decode_snapshot(decoded.payload)?;
+        Ok(decoded.seq_nr)
+    }
+
     /// Decodes and CRC32C-verifies a `journal-core` tablet snapshot blob and
     /// installs it into `tablet_id` (clearing `hydrating` and `dirty`).
     pub fn install_tablet_snapshot(

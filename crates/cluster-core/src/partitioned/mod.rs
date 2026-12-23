@@ -8,6 +8,7 @@
 
 pub mod app;
 pub mod engine;
+pub mod linearizability;
 pub mod shard;
 pub mod sim;
 pub mod tablet_store;
@@ -18,8 +19,12 @@ pub use self::{
         PartitionHandle, PartitionedApp,
     },
     engine::{AppHttpResponse, ClusterAction, ClusterEngine},
+    linearizability::{
+        ClusterSafetyViolation, KvOp, KvOpKind, KvOutcome, LinearizabilityError,
+        LinearizabilityHistory,
+    },
     shard::{LocalShardEngine, RemoteShardTabletMeta, ShardEffect, ShardTopologySnapshot},
-    sim::SimAppCluster,
+    sim::{SimAppCluster, SimFaultConfig},
     tablet_store::{
         KvPartition, PartitionState, TabletData, TabletStore, tablet_snapshot_key,
         tablet_snapshot_prefix,

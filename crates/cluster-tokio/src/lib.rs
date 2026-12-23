@@ -36,9 +36,9 @@ use std::{
 use cluster_core::{
     AppOutcome, AppRequest, AppResponse, ClusterAction, ClusterBootConfig, ClusterEngine,
     ControlChannel, InboundControl, MembershipManifestEntry, NodeRuntimeInfo, PartitionedApp,
-    SeedPeer, TransportCapabilities, decode_bootstrap_record, decode_membership_entry,
-    encode_bootstrap_record, encode_membership_entry, filter_live_seed_peers,
-    membership_object_key, select_bootstrap_voters,
+    PeerCapabilities, SeedPeer, SharedPolicyHook, TransportCapabilities, decode_bootstrap_record,
+    decode_membership_entry, encode_bootstrap_record, encode_membership_entry,
+    filter_live_seed_peers, membership_object_key, select_bootstrap_voters,
 };
 use glommio_cluster_inspect::{AdminConfig, AdminMode, NvmeInspect};
 use http1_core::{
@@ -96,6 +96,9 @@ pub struct TokioHostConfig {
     pub discovery_poll_interval: Duration,
     /// Maximum wait for S3 `bootstrap_expect` peer convergence at cold boot (default `30s`).
     pub discovery_bootstrap_timeout: Duration,
+    /// Optional custom Ops [`SharedPolicyHook`] enforced on transport startup,
+    /// inbound peer packets, peer admission, and rebalance migrations.
+    pub policy_hook: Option<SharedPolicyHook>,
     /// Optional TLS 1.3 mTLS configuration for encrypting the app HTTP listener
     /// and transparent cross-node request forwarding (`https://`).
     #[cfg(feature = "tls")]
@@ -117,9 +120,17 @@ impl TokioHostConfig {
             max_http_body_bytes: DEFAULT_MAX_HTTP_BODY_BYTES,
             discovery_poll_interval: DEFAULT_DISCOVERY_POLL_INTERVAL,
             discovery_bootstrap_timeout: DEFAULT_DISCOVERY_BOOTSTRAP_TIMEOUT,
+            policy_hook: None,
             #[cfg(feature = "tls")]
             app_tls: None,
         }
+    }
+
+    /// Attaches a custom fail-closed Ops [`SharedPolicyHook`] to this node.
+    #[must_use]
+    pub fn with_policy_hook(mut self, hook: SharedPolicyHook) -> Self {
+        self.policy_hook = Some(hook);
+        self
     }
 
     /// Overrides the periodic S3 dynamic membership poll interval.
@@ -482,7 +493,7 @@ where
     // Fail-closed policy validation BEFORE binding sockets or opening WAL files.
     cfg.boot
         .policy
-        .validate_transport(&transport_caps, None)
+        .validate_transport(&transport_caps, cfg.policy_hook.as_deref())
         .map_err(|v| io::Error::new(io::ErrorKind::PermissionDenied, v.to_string()))?;
     cfg.boot
         .policy
@@ -630,10 +641,12 @@ where
         }
     }
 
-    let mut engine = ClusterEngine::<A::Partition>::new(
+    let mut engine = ClusterEngine::<A::Partition>::with_capabilities_and_hook(
         cfg.boot.clone(),
         cfg.bind_ip,
         node_epoch,
+        PeerCapabilities::default(),
+        cfg.policy_hook.clone(),
         recovered_raft.as_deref(),
         0,
     );

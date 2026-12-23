@@ -402,6 +402,20 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
         }
     }
 
+    /// `true` if `RaftCp` quorum contact has expired or this node's boot epoch
+    /// was quarantined, fencing local tablet reads and writes.
+    #[inline]
+    #[must_use]
+    pub fn quorum_lost(&self) -> bool {
+        match &self.backend {
+            AppContextBackend::Engine { engine, .. } => {
+                !engine.control().has_quorum_lease(self.now_ns)
+                    || engine.control().is_self_quarantined()
+            }
+            AppContextBackend::Shard { shard, .. } => shard.topology().quorum_lost,
+        }
+    }
+
     /// Current committed topology epoch.
     #[inline]
     #[must_use]
@@ -463,8 +477,11 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
     pub fn route_key(&mut self, key: &str) -> KeyRoute<'_, P> {
         match &mut self.backend {
             AppContextBackend::Engine { engine, actions } => {
+                if !engine.control().has_quorum_lease(self.now_ns) {
+                    return KeyRoute::Unavailable;
+                }
                 let local_node = NodeId(engine.node_id());
-                let (tid, owner_epoch, rejection) = {
+                let (tid, owner_epoch, rejection, self_quarantined) = {
                     let ctrl = engine.control();
                     let tid = ctrl.tablet_table().tablet_for_key(key);
                     let Some(owner) = ctrl.tablet_owner(tid.as_u32()) else {
@@ -473,7 +490,12 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
                     let rej = ctrl
                         .validate_ownership(tid, owner.epoch, local_node, None)
                         .err();
-                    (tid.as_u32(), owner.epoch.as_u64(), rej)
+                    (
+                        tid.as_u32(),
+                        owner.epoch.as_u64(),
+                        rej,
+                        ctrl.is_self_quarantined(),
+                    )
                 };
 
                 if let Some(rej) = rejection {
@@ -491,6 +513,10 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
                         owner_node,
                         owner_http_addr,
                     };
+                }
+
+                if self_quarantined {
+                    return KeyRoute::Unavailable;
                 }
 
                 if engine.is_tablet_hydrating(tid) {
@@ -512,6 +538,9 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
                 })
             }
             AppContextBackend::Shard { shard, effects } => {
+                if shard.topology().quorum_lost {
+                    return KeyRoute::Unavailable;
+                }
                 let local_node = NodeId(shard.topology().node_id);
                 let tid = shard.topology().table.tablet_for_key(key).as_u32();
                 let Some(owner) = shard.topology().owner(tid) else {
@@ -600,8 +629,11 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
     pub fn owned_active_tablets(&self) -> Vec<(u32, u64)> {
         match &self.backend {
             AppContextBackend::Engine { engine, .. } => {
-                let local_node = NodeId(engine.node_id());
                 let ctrl = engine.control();
+                if !ctrl.has_quorum_lease(self.now_ns) || ctrl.is_self_quarantined() {
+                    return Vec::new();
+                }
+                let local_node = NodeId(engine.node_id());
                 let mut out = Vec::new();
                 for (idx, owner) in ctrl.tablet_table().owners().iter().enumerate() {
                     let tid = idx as u32;
@@ -617,6 +649,9 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
             }
             AppContextBackend::Shard { shard, .. } => {
                 let topo = shard.topology();
+                if topo.quorum_lost {
+                    return Vec::new();
+                }
                 let local_node = NodeId(topo.node_id);
                 let mut out = Vec::new();
                 for (idx, owner) in topo.table.owners().iter().enumerate() {
@@ -640,8 +675,11 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
     pub fn local_partitions(&self) -> Vec<(u32, u64, &P)> {
         match &self.backend {
             AppContextBackend::Engine { engine, .. } => {
-                let local_node = NodeId(engine.node_id());
                 let ctrl = engine.control();
+                if !ctrl.has_quorum_lease(self.now_ns) || ctrl.is_self_quarantined() {
+                    return Vec::new();
+                }
+                let local_node = NodeId(engine.node_id());
                 let mut out = Vec::new();
                 for (idx, owner) in ctrl.tablet_table().owners().iter().enumerate() {
                     let tid = idx as u32;
@@ -657,6 +695,9 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
             }
             AppContextBackend::Shard { shard, .. } => {
                 let topo = shard.topology();
+                if topo.quorum_lost {
+                    return Vec::new();
+                }
                 let local_node = NodeId(topo.node_id);
                 let mut out = Vec::new();
                 for (idx, owner) in topo.table.owners().iter().enumerate() {
@@ -685,6 +726,9 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
                 let local_node = NodeId(engine.node_id());
                 let epoch = {
                     let ctrl = engine.control();
+                    if !ctrl.has_quorum_lease(self.now_ns) || ctrl.is_self_quarantined() {
+                        return None;
+                    }
                     let owner = ctrl.tablet_owner(tablet_id)?;
                     if owner.node != local_node || ctrl.is_draining(tablet_id) {
                         return None;
@@ -701,7 +745,7 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
                 })
             }
             AppContextBackend::Shard { shard, effects } => {
-                if !shard.owns_tablet_slot(tablet_id) {
+                if !shard.owns_tablet_slot(tablet_id) || shard.topology().quorum_lost {
                     return None;
                 }
                 let epoch = {
@@ -889,6 +933,12 @@ impl PartitionedApp for KvApp {
             let node_id = ctx.node_id();
             match ctx.route_key(key) {
                 KeyRoute::Unavailable => {
+                    if ctx.quorum_lost() {
+                        return AppOutcome::Respond(AppResponse::json(
+                            "503 Service Unavailable",
+                            b"{\"error\":\"quorum_lost\"}".to_vec(),
+                        ));
+                    }
                     return AppOutcome::Respond(AppResponse::service_unavailable(
                         "topology unavailable",
                     ));

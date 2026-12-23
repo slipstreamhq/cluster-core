@@ -54,6 +54,8 @@ pub struct ShardTopologySnapshot {
     pub raft_role: &'static str,
     /// `true` if this node is currently the leader/owner.
     pub is_leader: bool,
+    /// `true` if `RaftCp` quorum contact has expired and local writes/reads must fail closed.
+    pub quorum_lost: bool,
     /// Exact committed `tablet-topology` virtual-tablet routing table.
     pub table: TabletTable<NodeId>,
     /// Virtual tablets currently in Phase 1 migration drain (writes fenced).

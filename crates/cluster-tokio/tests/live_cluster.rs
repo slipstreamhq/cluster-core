@@ -632,13 +632,20 @@ async fn tokio_three_node_ipv6_quic_mesh_with_p2p_scaleout_and_https_forwarding(
         nodes.push(handle);
     }
 
-    // Wait for Raft leader election + 3 alive members over 1-port QUIC mTLS.
+    // Wait for Raft leader election + committed Noop across all 3 nodes over 1-port QUIC mTLS.
     let mut elected = false;
     for _ in 0..100 {
-        if let Some(snap) = fetch_inspect(nodes[0].admin_addr().unwrap()).await
-            && snap.raft.leader_id.is_some()
-            && snap.members.iter().filter(|m| m.status == "Alive").count() == 3
-        {
+        let mut ready = 0usize;
+        for h in &nodes {
+            if let Some(snap) = fetch_inspect(h.admin_addr().unwrap()).await
+                && snap.raft.leader_id.is_some()
+                && snap.raft.last_applied >= 1
+                && snap.members.iter().filter(|m| m.status == "Alive").count() == 3
+            {
+                ready += 1;
+            }
+        }
+        if ready == 3 {
             elected = true;
             break;
         }
@@ -690,7 +697,10 @@ async fn tokio_three_node_ipv6_quic_mesh_with_p2p_scaleout_and_https_forwarding(
                 .iter()
                 .filter(|t| t.owner_node == 4 && t.state == "Active")
                 .count();
-            if snap.raft.voters.contains(&4) && owned_by_4 >= 3 {
+            if snap.raft.voters.contains(&4)
+                && owned_by_4 >= 3
+                && snap.tablets.iter().all(|t| t.state == "Active")
+            {
                 migrated = true;
                 break;
             }

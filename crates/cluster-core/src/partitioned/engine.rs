@@ -37,6 +37,7 @@ use crate::{
 };
 
 const MAX_RECENT_S3_OPS: usize = 64;
+const S3_HYDRATE_RETRY_DELAY_NS: u64 = 250_000_000;
 
 /// Side-effect emitted by [`ClusterEngine`] for the transport, WAL, S3, and
 /// sibling RSS shard drivers to execute.
@@ -199,7 +200,8 @@ pub struct ClusterEngine<P: PartitionState = KvPartition> {
     remote_shard_meta: BTreeMap<u32, RemoteShardTabletMeta>,
     s3_put_lsns: BTreeMap<u32, u64>,
     s3_puts_in_flight: BTreeSet<u32>,
-    s3_hydrates_in_flight: BTreeSet<u32>,
+    s3_hydrates_in_flight: BTreeMap<u32, (u64, String)>,
+    pending_s3_hydrate_retries: BTreeMap<u32, (u64, String, u64)>,
     pending_p2p_drains: BTreeMap<u32, (RouteEpoch, NodeId)>,
     s3_ops: VecDeque<S3ActivityInspect>,
     next_s3_seq: u64,
@@ -268,7 +270,8 @@ impl<P: PartitionState> ClusterEngine<P> {
             remote_shard_meta: BTreeMap::new(),
             s3_put_lsns: BTreeMap::new(),
             s3_puts_in_flight: BTreeSet::new(),
-            s3_hydrates_in_flight: BTreeSet::new(),
+            s3_hydrates_in_flight: BTreeMap::new(),
+            pending_s3_hydrate_retries: BTreeMap::new(),
             pending_p2p_drains: BTreeMap::new(),
             s3_ops: VecDeque::new(),
             next_s3_seq: 1,
@@ -420,6 +423,8 @@ impl<P: PartitionState> ClusterEngine<P> {
             local_ip: self.local_ip(),
             raft_role: self.raft_role_str(),
             is_leader: self.is_leader(),
+            quorum_lost: !self.control.last_quorum_lease_valid()
+                || self.control.is_self_quarantined(),
             table: self.control.tablet_table().clone(),
             draining_tablets: self.control.draining_tablet_ids(),
             hydrating_tablets: hydrating,
@@ -533,12 +538,16 @@ impl<P: PartitionState> ClusterEngine<P> {
         ctx.into_actions()
     }
 
-    /// Advances SWIM, Raft/Gossip, SBR, migrations, and periodic S3 checkpoints.
+    /// Advances SWIM, Raft/Gossip, SBR, migrations, failed S3 hydrate retries,
+    /// and periodic S3 checkpoints.
     pub fn tick(&mut self, now_ns: u64) -> Vec<ClusterAction> {
         let mut out = Vec::new();
         let ctrl_acts = self.control.tick(now_ns);
         self.translate_control_actions(ctrl_acts, now_ns, &mut out);
+        self.retry_pending_s3_hydrates(now_ns, &mut out);
         if self.config().s3_enabled()
+            && self.control.has_quorum_lease(now_ns)
+            && !self.control.is_self_quarantined()
             && matches!(
                 self.policy().handoff.strategy,
                 HandoffStrategy::S3Checkpoint { .. } | HandoffStrategy::Hybrid { .. }
@@ -547,6 +556,33 @@ impl<P: PartitionState> ClusterEngine<P> {
             self.maybe_schedule_periodic_s3_checkpoints(now_ns, &mut out);
         }
         out
+    }
+
+    fn retry_pending_s3_hydrates(&mut self, now_ns: u64, out: &mut Vec<ClusterAction>) {
+        let local_node = NodeId(self.node_id());
+        let due: Vec<(u32, u64, String)> = self
+            .pending_s3_hydrate_retries
+            .iter()
+            .filter(|(_, (_, _, retry_at))| now_ns >= *retry_at)
+            .map(|(&tid, (epoch, prefix, _))| (tid, *epoch, prefix.clone()))
+            .collect();
+        for (tid, epoch, prefix) in due {
+            self.pending_s3_hydrate_retries.remove(&tid);
+            let still_owned = self
+                .control
+                .tablet_owner(tid)
+                .is_some_and(|o| o.node == local_node && o.epoch.as_u64() == epoch);
+            if !still_owned || self.s3_hydrates_in_flight.contains_key(&tid) {
+                continue;
+            }
+            self.s3_hydrates_in_flight
+                .insert(tid, (epoch, prefix.clone()));
+            out.push(ClusterAction::S3HydrateTablet {
+                tablet_id: tid,
+                epoch,
+                prefix,
+            });
+        }
     }
 
     /// Processes any inbound control-plane packet/frame (`Swim`, `Raft`, or `Handoff`).
@@ -680,35 +716,54 @@ impl<P: PartitionState> ClusterEngine<P> {
         now_ns: u64,
     ) -> Vec<ClusterAction> {
         let mut out = Vec::new();
-        self.s3_hydrates_in_flight.remove(&tablet_id);
+        let inflight = self.s3_hydrates_in_flight.remove(&tablet_id);
+        let default_prefix = inflight
+            .as_ref()
+            .map(|(_, p)| p.clone())
+            .unwrap_or_else(|| tablet_snapshot_prefix(&self.config().cluster_name, tablet_id));
         let byte_len = snapshot_bytes.as_ref().map_or(0, |b| b.len() as u64);
         self.record_s3_op(
             now_ns,
             "GET",
             Some(tablet_id),
-            key.clone()
-                .unwrap_or_else(|| tablet_snapshot_prefix(&self.config().cluster_name, tablet_id)),
+            key.clone().unwrap_or_else(|| default_prefix.clone()),
             byte_len,
             latency_ms,
             ok,
             etag.clone(),
             error,
         );
+
+        // Fence stale/delayed S3 hydration responses if ownership moved away
+        // or advanced to a newer epoch while the S3 GET was in flight.
+        let local_node = NodeId(self.node_id());
+        let current_owner = self.control.tablet_owner(tablet_id);
+        let Some(owner) = current_owner else {
+            return out;
+        };
+        if owner.node != local_node {
+            return out;
+        }
+        if let Some((expected_epoch, _)) = inflight.as_ref()
+            && owner.epoch.as_u64() != *expected_epoch
+        {
+            return out;
+        }
+
         let core_idx = self.core_for_tablet(tablet_id);
-        if core_idx == 0 {
-            if ok {
+        let mut need_retry = !ok;
+        if ok {
+            if core_idx == 0 {
                 if let Some(ref raw) = snapshot_bytes {
                     if let Err(err) = self
                         .store
                         .install_tablet_snapshot(tablet_id, raw, key, etag, now_ns)
                     {
-                        let t = self.store.tablet_mut(tablet_id);
-                        t.hydrating = false;
-                        t.last_checkpoint_ns = now_ns;
+                        need_retry = true;
                         self.control.record_event(
                             now_ns,
                             "s3_hydrate_err",
-                            format!("tablet-{tablet_id} snapshot decode error: {err}"),
+                            format!("tablet-{tablet_id} snapshot decode error (retrying): {err}"),
                         );
                     }
                 } else {
@@ -717,25 +772,39 @@ impl<P: PartitionState> ClusterEngine<P> {
                     t.last_checkpoint_ns = now_ns;
                 }
             } else {
-                let t = self.store.tablet_mut(tablet_id);
-                t.hydrating = false;
-                t.last_checkpoint_ns = now_ns;
-            }
-        } else {
-            let m = self.remote_shard_meta.entry(tablet_id).or_default();
-            m.hydrating = false;
-            m.last_checkpoint_ns = now_ns;
-            if ok {
+                let m = self.remote_shard_meta.entry(tablet_id).or_default();
+                m.hydrating = false;
+                m.last_checkpoint_ns = now_ns;
                 m.last_s3_key = key.clone();
                 m.last_s3_etag = etag.clone();
+                out.push(ClusterAction::InstallShardSnapshot {
+                    target_core: core_idx,
+                    tablet_id,
+                    raw_snapshot: snapshot_bytes,
+                    s3_key: key,
+                    s3_etag: etag,
+                });
             }
-            out.push(ClusterAction::InstallShardSnapshot {
-                target_core: core_idx,
+        }
+        if need_retry {
+            // Fail closed: NEVER clear `hydrating` on transient S3 error or
+            // corrupt snapshot payload; retry with backoff until S3 succeeds
+            // or ownership leaves this node.
+            if core_idx == 0 {
+                self.store.mark_hydrating(tablet_id);
+            } else {
+                self.remote_shard_meta.entry(tablet_id).or_default().hydrating = true;
+            }
+            self.pending_s3_hydrate_retries.insert(
                 tablet_id,
-                raw_snapshot: if ok { snapshot_bytes } else { None },
-                s3_key: if ok { key } else { None },
-                s3_etag: if ok { etag } else { None },
-            });
+                (
+                    owner.epoch.as_u64(),
+                    default_prefix,
+                    now_ns.saturating_add(S3_HYDRATE_RETRY_DELAY_NS),
+                ),
+            );
+        } else {
+            self.pending_s3_hydrate_retries.remove(&tablet_id);
         }
         out
     }
@@ -1043,26 +1112,29 @@ impl<P: PartitionState> ClusterEngine<P> {
                         });
                     }
                 } else if use_s3 {
-                    if core_idx == 0 {
-                        let (lsn, bytes) = self.store.encode_tablet_snapshot(tid);
-                        let key = tablet_snapshot_key(&self.config().cluster_name, tid, dep, lsn);
-                        self.s3_puts_in_flight.insert(tid);
-                        self.s3_put_lsns.insert(tid, lsn);
-                        out.push(ClusterAction::S3PutTabletSnapshot {
-                            tablet_id: tid,
-                            epoch: dep,
-                            lsn,
-                            key,
-                            bytes,
-                            for_drain_epoch: Some(dep),
-                        });
-                    } else {
-                        out.push(ClusterAction::RequestShardSnapshot {
-                            target_core: core_idx,
-                            tablet_id: tid,
-                            epoch: dep,
-                            for_drain_epoch: Some(dep),
-                        });
+                    if !self.s3_puts_in_flight.contains(&tid) {
+                        if core_idx == 0 {
+                            let (lsn, bytes) = self.store.encode_tablet_snapshot(tid);
+                            let key = tablet_snapshot_key(&self.config().cluster_name, tid, dep, lsn);
+                            self.s3_puts_in_flight.insert(tid);
+                            self.s3_put_lsns.insert(tid, lsn);
+                            out.push(ClusterAction::S3PutTabletSnapshot {
+                                tablet_id: tid,
+                                epoch: dep,
+                                lsn,
+                                key,
+                                bytes,
+                                for_drain_epoch: Some(dep),
+                            });
+                        } else {
+                            self.s3_puts_in_flight.insert(tid);
+                            out.push(ClusterAction::RequestShardSnapshot {
+                                target_core: core_idx,
+                                tablet_id: tid,
+                                epoch: dep,
+                                for_drain_epoch: Some(dep),
+                            });
+                        }
                     }
                 } else {
                     let follow = self.control.on_handoff_complete(
@@ -1102,8 +1174,14 @@ impl<P: PartitionState> ClusterEngine<P> {
                         }
                     }
                     HandoffSource::S3Prefix(prefix) => {
-                        if !self.s3_hydrates_in_flight.contains(&tid) {
-                            self.s3_hydrates_in_flight.insert(tid);
+                        let ep = epoch.as_u64();
+                        self.pending_s3_hydrate_retries.remove(&tid);
+                        let already_same_epoch = self
+                            .s3_hydrates_in_flight
+                            .get(&tid)
+                            .is_some_and(|&(in_ep, _)| in_ep == ep);
+                        if !already_same_epoch {
+                            self.s3_hydrates_in_flight.insert(tid, (ep, prefix.clone()));
                             if core_idx == 0 {
                                 self.store.mark_hydrating(tid);
                             } else {
@@ -1111,7 +1189,7 @@ impl<P: PartitionState> ClusterEngine<P> {
                             }
                             out.push(ClusterAction::S3HydrateTablet {
                                 tablet_id: tid,
-                                epoch: epoch.as_u64(),
+                                epoch: ep,
                                 prefix,
                             });
                         }
@@ -1127,6 +1205,11 @@ impl<P: PartitionState> ClusterEngine<P> {
             }
             TabletLifecycleAction::DropLocal { tablet } => {
                 let tid = tablet.as_u32();
+                self.s3_hydrates_in_flight.remove(&tid);
+                self.pending_s3_hydrate_retries.remove(&tid);
+                self.s3_puts_in_flight.remove(&tid);
+                self.s3_put_lsns.remove(&tid);
+                self.pending_p2p_drains.remove(&tid);
                 let core_idx = self.core_for_tablet(tid);
                 if core_idx == 0 {
                     self.store.drop_tablet(tid);

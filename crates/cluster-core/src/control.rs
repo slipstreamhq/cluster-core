@@ -155,6 +155,8 @@ struct IndirectProbeForward {
 #[derive(Clone, Debug)]
 struct DrainTracking {
     drain_epoch: RouteEpoch,
+    to_node: NodeId,
+    to_shard: ShardId,
     started_ns: u64,
     artifact_token: Option<String>,
 }
@@ -190,9 +192,14 @@ pub struct ClusterControlPlane {
     peer_control_addrs: BTreeMap<NodeId, SocketAddr>,
     peer_descriptors: BTreeMap<NodeId, PeerDescriptor>,
     unreachable_since: BTreeMap<NodeId, (u64, u64)>,
+    voter_contacts: BTreeMap<u32, (u64, u64)>,
+    leader_barrier_index: Option<(u64, u64)>,
+    last_leader_contact_ns: Option<(u64, u64)>,
+    last_quorum_lease_valid: bool,
     drains_in_flight: BTreeMap<u32, DrainTracking>,
     direct_inbound: BTreeMap<u32, InboundReassembly>,
-    direct_ready_snapshots: BTreeMap<u32, Vec<u8>>,
+    direct_ready_snapshots: BTreeMap<u32, (u64, Vec<u8>)>,
+    completed_direct_acks: BTreeMap<u32, (u64, u32)>,
     indirect_forwards: BTreeMap<u64, IndirectProbeForward>,
     next_proxy_seq: u64,
     last_join_req_ns: u64,
@@ -343,9 +350,9 @@ impl ClusterControlPlane {
                     initial_voters.iter().map(|&id| (id, 1)).collect();
                 let sm = TopologyRaftSm::new(num_tablets, &init_nodes);
                 let raft_cfg = RaftConfig {
-                    election_timeout_min: Duration::from_millis(450),
-                    election_timeout_max: Duration::from_millis(900),
-                    heartbeat_interval: Duration::from_millis(120),
+                    election_timeout_min: Duration::from_millis(400),
+                    election_timeout_max: Duration::from_millis(800),
+                    heartbeat_interval: Duration::from_millis(80),
                     max_entries_per_rpc: 16,
                     ..RaftConfig::default()
                 };
@@ -403,6 +410,10 @@ impl ClusterControlPlane {
         };
 
         let cached_table = table_from_engine(&topology);
+        let initial_quorum_valid = match &topology {
+            TopologyEngine::RaftCp(r) => r.voters().len() <= 1 && r.is_voter(),
+            TopologyEngine::GossipAp(_) | TopologyEngine::Static(_) => true,
+        };
         let mut cp = Self {
             config,
             policy,
@@ -418,9 +429,14 @@ impl ClusterControlPlane {
             peer_control_addrs,
             peer_descriptors,
             unreachable_since: BTreeMap::new(),
+            voter_contacts: BTreeMap::new(),
+            leader_barrier_index: None,
+            last_leader_contact_ns: None,
+            last_quorum_lease_valid: initial_quorum_valid,
             drains_in_flight: BTreeMap::new(),
             direct_inbound: BTreeMap::new(),
             direct_ready_snapshots: BTreeMap::new(),
+            completed_direct_acks: BTreeMap::new(),
             indirect_forwards: BTreeMap::new(),
             next_proxy_seq: 1u64 << 62,
             last_join_req_ns: 0,
@@ -591,6 +607,150 @@ impl ClusterControlPlane {
         match &self.topology {
             TopologyEngine::RaftCp(r) => r.is_awaiting_snapshot(),
             _ => false,
+        }
+    }
+
+    /// Returns `true` if the committed Raft topology has authoritatively
+    /// quarantined this node's current boot [`NodeEpoch`].
+    #[must_use]
+    pub fn is_self_quarantined(&self) -> bool {
+        match &self.topology {
+            TopologyEngine::RaftCp(r) => r
+                .state_machine()
+                .topology()
+                .nodes()
+                .get(&self.node_id.as_u32())
+                .is_some_and(|n| {
+                    !n.active
+                        && n.quarantined_epoch
+                            .is_some_and(|e| e >= self.node_epoch.as_u64())
+                }),
+            TopologyEngine::GossipAp(_) | TopologyEngine::Static(_) => false,
+        }
+    }
+
+    /// Duration in nanoseconds of the quorum contact lease used to fence
+    /// partitioned minority nodes in `RaftCp` mode before the majority can
+    /// quarantine and reassign their tablets.
+    #[must_use]
+    pub fn quorum_lease_ns(&self) -> u64 {
+        let grace_ms = self
+            .policy
+            .topology
+            .quarantine_grace
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        // Strictly <= quarantine_grace / 3 (clamped to [280ms, 750ms]) paired
+        // with Leader CheckQuorum suppression and an SBR floor of >= 3 * lease:
+        // even a 5+ node minority containing the old leader + followers expires
+        // in <= 2 * lease (even at +/- 25% clock drift) strictly before majority
+        // SBR (SWIM detection + >= 3 * lease) can activate migrated tablets.
+        let lease_ms = (grace_ms / 3).clamp(280, 750);
+        lease_ms.saturating_mul(1_000_000)
+    }
+
+    /// Returns `true` if a `RaftCp` leader has fresh contact with a strict
+    /// majority of `voters()` in `current_term` (used for Raft §6.2 CheckQuorum
+    /// suppression of stale heartbeats).
+    fn has_leader_quorum_contact(&self, now_ns: u64) -> bool {
+        let TopologyEngine::RaftCp(ref r) = self.topology else {
+            return true;
+        };
+        let voters = r.voters();
+        if voters.len() <= 1 && r.is_voter() {
+            return true;
+        }
+        if !r.is_leader() {
+            return false;
+        }
+        let cur_term = r.current_term();
+        let lease_ns = self.quorum_lease_ns();
+        let mut fresh = usize::from(r.is_voter());
+        let self_id = self.node_id.as_u32();
+        for &v in voters {
+            if v == self_id {
+                continue;
+            }
+            if let Some(&(t, ts)) = self.voter_contacts.get(&v)
+                && t == cur_term
+                && now_ns.saturating_sub(ts) <= lease_ns
+            {
+                fresh += 1;
+            }
+        }
+        fresh > voters.len() / 2
+    }
+
+    /// Returns `true` if this node currently holds valid quorum contact to serve
+    /// locally owned tablets without split-brain risk.
+    ///
+    /// - `StaticStandalone` and `GossipAp` always return `true` (AP mode chooses
+    ///   availability under partition).
+    /// - Single-voter `RaftCp` always returns `true`.
+    /// - Multi-voter `RaftCp` returns `true` iff:
+    ///   - **Leader:** a strict majority of `voters()` (including self) responded
+    ///     in `current_term` within [`Self::quorum_lease_ns`] AND the leader has
+    ///     committed and applied its current-term Figure 8 barrier.
+    ///   - **Follower:** an up-to-date `AppendEntries` (`last_applied >= leader_commit`)
+    ///     was received from `leader_id` in `current_term` within
+    ///     [`Self::quorum_lease_ns`].
+    ///   - **Candidate:** `false`.
+    #[must_use]
+    pub fn has_quorum_lease(&self, now_ns: u64) -> bool {
+        let TopologyEngine::RaftCp(ref r) = self.topology else {
+            return true;
+        };
+        let voters = r.voters();
+        if voters.len() <= 1 && r.is_voter() {
+            return true;
+        }
+        let cur_term = r.current_term();
+        let lease_ns = self.quorum_lease_ns();
+        match r.role() {
+            RaftRole::Leader => {
+                if let Some((bt, bidx)) = self.leader_barrier_index
+                    && bt == cur_term
+                    && r.last_applied() < bidx
+                {
+                    return false;
+                }
+                self.has_leader_quorum_contact(now_ns)
+            }
+            RaftRole::Follower => {
+                r.leader_id().is_some()
+                    && !r.is_awaiting_snapshot()
+                    && self
+                        .last_leader_contact_ns
+                        .is_some_and(|(t, ts)| t == cur_term && now_ns.saturating_sub(ts) <= lease_ns)
+            }
+            RaftRole::Candidate => false,
+        }
+    }
+
+    /// Cached quorum lease state from the most recent [`Self::tick`] or
+    /// [`Self::on_control_packet`], used for lock-free [`crate::partitioned::ShardTopologySnapshot`]
+    /// propagation to sibling RSS cores.
+    #[inline]
+    #[must_use]
+    pub const fn last_quorum_lease_valid(&self) -> bool {
+        self.last_quorum_lease_valid
+    }
+
+    fn sync_quorum_lease_transition(&mut self, now_ns: u64, out: &mut Vec<ControlAction>) {
+        let valid = self.has_quorum_lease(now_ns);
+        if valid != self.last_quorum_lease_valid {
+            self.last_quorum_lease_valid = valid;
+            self.topology_gen = self.topology_gen.saturating_add(1);
+            let (kind, msg) = if valid {
+                ("quorum_restored", alloc::format!("{} quorum lease active", self.node_id))
+            } else {
+                ("quorum_lost", alloc::format!("{} quorum lease expired (fencing local writes)", self.node_id))
+            };
+            self.record_event(now_ns, kind, msg);
+            out.push(ControlAction::TopologyUpdated {
+                generation: self.topology_gen,
+                table: self.cached_table.clone(),
+            });
         }
     }
 
@@ -844,7 +1004,9 @@ impl ClusterControlPlane {
 
     /// Consumes a P2P reassembled snapshot previously received for `tablet_id`, if any.
     pub fn take_direct_snapshot(&mut self, tablet_id: u32) -> Option<Vec<u8>> {
-        self.direct_ready_snapshots.remove(&tablet_id)
+        self.direct_ready_snapshots
+            .remove(&tablet_id)
+            .map(|(_, bytes)| bytes)
     }
 
     /// Splits a full tablet snapshot blob into CRC32C-authenticated [`ControlEnvelope`]s
@@ -922,6 +1084,7 @@ impl ClusterControlPlane {
             ControlChannel::Handoff => self.handle_handoff_payload(from, payload, now_ns, &mut out),
             ControlChannel::Admin | ControlChannel::AppData => {}
         }
+        self.sync_quorum_lease_transition(now_ns, &mut out);
         out
     }
 
@@ -969,27 +1132,41 @@ impl ClusterControlPlane {
                 .drain_retry_interval
                 .as_nanos()
                 .min(u128::from(u64::MAX)) as u64;
-            let retries: Vec<(u32, RouteEpoch, String)> = self
-                .drains_in_flight
-                .iter()
-                .filter_map(|(&tid, d)| {
-                    if let Some(ref tok) = d.artifact_token
-                        && now_ns.saturating_sub(d.started_ns) >= retry_ns
-                    {
-                        Some((tid, d.drain_epoch, tok.clone()))
+            let mut complete_retries: Vec<(u32, RouteEpoch, String)> = Vec::new();
+            let mut begin_retries: Vec<(u32, RouteEpoch, NodeId, ShardId)> = Vec::new();
+            for (&tid, d) in &self.drains_in_flight {
+                if now_ns.saturating_sub(d.started_ns) >= retry_ns {
+                    if let Some(ref tok) = d.artifact_token {
+                        complete_retries.push((tid, d.drain_epoch, tok.clone()));
                     } else {
-                        None
+                        begin_retries.push((tid, d.drain_epoch, d.to_node, d.to_shard));
                     }
-                })
-                .collect();
-            for (tid, dep, tok) in retries {
+                }
+            }
+            for (tid, dep, tok) in complete_retries {
                 if let Some(d) = self.drains_in_flight.get_mut(&tid) {
                     d.started_ns = now_ns;
                 }
                 self.send_drain_complete(tid, dep, tok, now_ns, &mut out);
             }
+            for (tid, dep, to_node, to_shard) in begin_retries {
+                if let Some(d) = self.drains_in_flight.get_mut(&tid) {
+                    d.started_ns = now_ns;
+                }
+                let to_addr = self.peer_addr_for(to_node, EndpointRole::Handoff);
+                out.push(ControlAction::TabletLifecycle(
+                    TabletLifecycleAction::BeginDrain {
+                        tablet: TabletId(tid),
+                        drain_epoch: dep,
+                        to_node,
+                        to_shard,
+                        to_addr,
+                    },
+                ));
+            }
         }
 
+        self.sync_quorum_lease_transition(now_ns, &mut out);
         out
     }
 
@@ -1010,10 +1187,15 @@ impl ClusterControlPlane {
             d.artifact_token = Some(token.clone());
             d.started_ns = now_ns;
         } else {
+            let (to_node, to_shard) = self
+                .migration(tablet_id)
+                .map_or((NodeId(0), ShardId(0)), |m| (m.to_node, ShardId(m.to_shard)));
             self.drains_in_flight.insert(
                 tablet_id,
                 DrainTracking {
                     drain_epoch,
+                    to_node,
+                    to_shard,
                     started_ns: now_ns,
                     artifact_token: Some(token.clone()),
                 },
@@ -1670,7 +1852,8 @@ impl ClusterControlPlane {
                 && is_mine
                 && let Some(o) = new_o
             {
-                let source = self.handoff_source_for_tablet(t.as_u32());
+                let source =
+                    self.handoff_source_for_tablet(t.as_u32(), Some(o.epoch.as_u64().saturating_sub(1)));
                 out.push(ControlAction::TabletLifecycle(
                     TabletLifecycleAction::Activate {
                         tablet: t,
@@ -1728,6 +1911,9 @@ impl ClusterControlPlane {
             } => {
                 self.learn_raft_peer_addr(peer, from);
                 if let TopologyEngine::RaftCp(ref mut raft) = self.topology {
+                    if vote_granted && term == raft.current_term() {
+                        self.voter_contacts.insert(peer, (term, now_ns));
+                    }
                     let acts = raft.on_request_vote_resp(peer, term, vote_granted, raft_now);
                     self.process_raft_actions(acts, now_ns, out);
                 }
@@ -1752,6 +1938,14 @@ impl ClusterControlPlane {
                         raft_now,
                     );
                     self.process_raft_actions(acts, now_ns, out);
+                    if let TopologyEngine::RaftCp(ref r) = self.topology
+                        && r.role() == RaftRole::Follower
+                        && r.current_term() == term
+                        && !r.is_awaiting_snapshot()
+                        && r.last_applied() >= leader_commit
+                    {
+                        self.last_leader_contact_ns = Some((term, now_ns));
+                    }
                 }
             }
             RaftWireMsg::AppendEntriesResp {
@@ -1766,13 +1960,17 @@ impl ClusterControlPlane {
                     let acts =
                         raft.on_append_entries_resp(peer, term, success, match_index, raft_now);
                     self.process_raft_actions(acts, now_ns, out);
-                    if let TopologyEngine::RaftCp(ref r) = self.topology
-                        && r.is_leader()
-                        && r.state_machine().is_learner(peer)
-                        && !r.voters().contains(&peer)
-                        && match_index >= r.snapshot_index().max(1)
-                    {
-                        promote_learner = Some(peer);
+                    if let TopologyEngine::RaftCp(ref r) = self.topology {
+                        if r.is_leader() && term == r.current_term() {
+                            self.voter_contacts.insert(peer, (term, now_ns));
+                        }
+                        if r.is_leader()
+                            && r.state_machine().is_learner(peer)
+                            && !r.voters().contains(&peer)
+                            && match_index >= r.snapshot_index().max(1)
+                        {
+                            promote_learner = Some(peer);
+                        }
                     }
                 }
                 if let Some(learner) = promote_learner {
@@ -1789,6 +1987,11 @@ impl ClusterControlPlane {
                 if let TopologyEngine::RaftCp(ref mut raft) = self.topology {
                     let acts = raft.on_install_snapshot(term, leader_id, snapshot, raft_now);
                     self.process_raft_actions(acts, now_ns, out);
+                    // Intentionally do NOT refresh `last_leader_contact_ns` here:
+                    // `InstallSnapshot` only restores up to `snapshot.last_included_index`,
+                    // which may still lag `leader_commit`. The follow-up `AppendEntries`
+                    // with `last_applied >= leader_commit` grants the quorum lease once
+                    // the follower is genuinely caught up.
                 }
                 self.refresh_cached_table();
                 if self.cached_table != prev_table {
@@ -1808,14 +2011,18 @@ impl ClusterControlPlane {
                     let acts =
                         raft.on_install_snapshot_resp(peer, term, success, match_index, raft_now);
                     self.process_raft_actions(acts, now_ns, out);
-                    if let TopologyEngine::RaftCp(ref r) = self.topology
-                        && r.is_leader()
-                        && r.state_machine().is_learner(peer)
-                        && !r.voters().contains(&peer)
-                        && success
-                        && match_index >= r.snapshot_index().max(1)
-                    {
-                        promote_learner = Some(peer);
+                    if let TopologyEngine::RaftCp(ref r) = self.topology {
+                        if r.is_leader() && term == r.current_term() {
+                            self.voter_contacts.insert(peer, (term, now_ns));
+                        }
+                        if r.is_leader()
+                            && r.state_machine().is_learner(peer)
+                            && !r.voters().contains(&peer)
+                            && success
+                            && match_index >= r.snapshot_index().max(1)
+                        {
+                            promote_learner = Some(peer);
+                        }
                     }
                 }
                 if let Some(learner) = promote_learner {
@@ -1966,6 +2173,29 @@ impl ClusterControlPlane {
                 if (total_bytes as usize) > MAX_REASSEMBLY_BYTES {
                     return;
                 }
+                // Idempotent re-ACK if the previous ChunkAck was lost on the wire.
+                if let Some(&(acked_epoch, acked_crc)) = self.completed_direct_acks.get(&tablet_id)
+                    && acked_epoch == drain_epoch
+                    && acked_crc == full_crc32c
+                {
+                    let ack = HandoffWireMsg::ChunkAck {
+                        from: self.node_id,
+                        tablet_id,
+                        drain_epoch,
+                        ok: true,
+                        full_crc32c: acked_crc,
+                    };
+                    let reply_addr = self
+                        .peer_addr_for(sender, EndpointRole::Handoff)
+                        .unwrap_or(from);
+                    out.push(ControlAction::SendControl(ControlEnvelope {
+                        to_node: Some(sender),
+                        to_addr: reply_addr,
+                        channel: ControlChannel::Handoff,
+                        payload: encode_handoff_msg(&ack),
+                    }));
+                    return;
+                }
                 if !self.direct_inbound.contains_key(&tablet_id)
                     && self.direct_inbound.len() >= MAX_INFLIGHT_REASSEMBLIES
                 {
@@ -2006,7 +2236,10 @@ impl ClusterControlPlane {
                     let ok = buf.len() == done.total_bytes as usize
                         && crc32c(&buf) == done.full_crc32c;
                     if ok {
-                        self.direct_ready_snapshots.insert(tablet_id, buf);
+                        self.direct_ready_snapshots
+                            .insert(tablet_id, (drain_epoch, buf));
+                        self.completed_direct_acks
+                            .insert(tablet_id, (drain_epoch, done.full_crc32c));
                         self.record_event(
                             now_ns,
                             "p2p_handoff_rx",
@@ -2149,6 +2382,9 @@ impl ClusterControlPlane {
     }
 
     fn leader_sbr_and_rebalance_tick(&mut self, now_ns: u64, out: &mut Vec<ControlAction>) {
+        if !self.has_quorum_lease(now_ns) {
+            return;
+        }
         let TopologyMode::RaftCp { sbr } = self.policy.topology.mode else {
             return;
         };
@@ -2167,34 +2403,61 @@ impl ClusterControlPlane {
         };
 
         let raft_now = RaftInstant::from_nanos(now_ns);
-        let grace_ns = stable_after.as_nanos().min(u128::from(u64::MAX)) as u64;
+        let raw_grace_ns = stable_after.as_nanos().min(u128::from(u64::MAX)) as u64;
+        let grace_ns = raw_grace_ns.max(self.quorum_lease_ns().saturating_mul(3));
 
-        // 1. Check static quorum guard if configured.
+        // 1. Check static quorum guard & self-quarantine guard.
+        // A leader whose own boot epoch was already quarantined must never
+        // quarantine healthy peers, and SBR must never leave zero active nodes.
         let alive_count = 1 + self
             .swim
             .members()
             .into_iter()
             .filter(|m| m.status == MemberStatus::Alive)
             .count();
-        let can_quarantine = min_quorum.is_none_or(|mq| alive_count >= mq);
+        let active_nodes_count = match &self.topology {
+            TopologyEngine::RaftCp(r) => r
+                .state_machine()
+                .topology()
+                .nodes()
+                .values()
+                .filter(|n| n.active)
+                .count(),
+            _ => 0,
+        };
+        let min_active_floor = min_quorum.unwrap_or(1).max(1);
+        let can_quarantine = !self.is_self_quarantined()
+            && min_quorum.is_none_or(|mq| alive_count >= mq)
+            && active_nodes_count > min_active_floor;
 
         // 2. Quarantine peers unreachable past `stable_after`.
         if can_quarantine {
+            let mut remaining_active = active_nodes_count;
             let mut to_quarantine: Vec<(u32, u64)> = Vec::new();
             for (&pid, &(epoch, since)) in &self.unreachable_since {
+                if remaining_active <= min_active_floor {
+                    break;
+                }
                 if now_ns.saturating_sub(since) >= grace_ns {
-                    let already_q = match &self.topology {
-                        TopologyEngine::RaftCp(r) => r
+                    let (already_q, is_active) = match &self.topology {
+                        TopologyEngine::RaftCp(r) => match r
                             .state_machine()
                             .topology()
                             .nodes()
                             .get(&pid.as_u32())
-                            .is_some_and(|n| {
-                                !n.active && n.quarantined_epoch.is_some_and(|e| e >= epoch)
-                            }),
-                        _ => true,
+                        {
+                            Some(n) => (
+                                !n.active && n.quarantined_epoch.is_some_and(|e| e >= epoch),
+                                n.active,
+                            ),
+                            None => (false, false),
+                        },
+                        _ => (true, false),
                     };
                     if !already_q {
+                        if is_active {
+                            remaining_active = remaining_active.saturating_sub(1);
+                        }
                         to_quarantine.push((pid.as_u32(), epoch));
                     }
                 }
@@ -2223,15 +2486,16 @@ impl ClusterControlPlane {
         if auto_register {
             let own_shards = self.local_descriptor.num_shards.max(1);
             let own_id = self.node_id.as_u32();
-            let own_need_reg = match &self.topology {
-                TopologyEngine::RaftCp(r) => r
-                    .state_machine()
-                    .topology()
-                    .nodes()
-                    .get(&own_id)
-                    .is_none_or(|n| !n.active || n.num_shards != own_shards),
-                _ => false,
-            };
+            let own_need_reg = !self.is_self_quarantined()
+                && match &self.topology {
+                    TopologyEngine::RaftCp(r) => r
+                        .state_machine()
+                        .topology()
+                        .nodes()
+                        .get(&own_id)
+                        .is_none_or(|n| !n.active || n.num_shards != own_shards),
+                    _ => false,
+                };
             if own_need_reg
                 && let TopologyEngine::RaftCp(ref mut raft) = self.topology
                 && let Ok((_, acts)) = raft.propose(
@@ -2411,8 +2675,14 @@ impl ClusterControlPlane {
             .and_then(|d| d.zone.clone())
     }
 
-    fn handoff_source_for_tablet(&mut self, tablet_id: u32) -> HandoffSource {
-        if let Some(bytes) = self.direct_ready_snapshots.remove(&tablet_id) {
+    fn handoff_source_for_tablet(
+        &mut self,
+        tablet_id: u32,
+        expected_drain_epoch: Option<u64>,
+    ) -> HandoffSource {
+        if let Some((stored_epoch, bytes)) = self.direct_ready_snapshots.remove(&tablet_id)
+            && expected_drain_epoch.is_none_or(|exp| stored_epoch == exp)
+        {
             return HandoffSource::DirectBytes(bytes);
         }
         match &self.policy.handoff.strategy {
@@ -2429,6 +2699,30 @@ impl ClusterControlPlane {
             HandoffStrategy::DirectPeerStream { .. } | HandoffStrategy::StatelessFence => {
                 HandoffSource::Stateless
             }
+        }
+    }
+
+    fn prune_stale_direct_handoff(&mut self, tid: u32, obsolete_below_epoch: u64) {
+        if self
+            .direct_ready_snapshots
+            .get(&tid)
+            .is_some_and(|(ep, _)| *ep < obsolete_below_epoch)
+        {
+            self.direct_ready_snapshots.remove(&tid);
+        }
+        if self
+            .direct_inbound
+            .get(&tid)
+            .is_some_and(|inb| inb.drain_epoch < obsolete_below_epoch)
+        {
+            self.direct_inbound.remove(&tid);
+        }
+        if self
+            .completed_direct_acks
+            .get(&tid)
+            .is_some_and(|(ep, _)| *ep < obsolete_below_epoch)
+        {
+            self.completed_direct_acks.remove(&tid);
         }
     }
 
@@ -2499,7 +2793,29 @@ impl ClusterControlPlane {
                     entries,
                     leader_commit,
                 } => {
-                    if let Some(addr) = self.peer_addr_for(NodeId(to), EndpointRole::Raft) {
+                    // Raft §6.2 CheckQuorum + asymmetric-partition lease fence:
+                    // 1. A leader that lost majority contact MUST NOT keep
+                    //    refreshing follower leases in a >= 2-node minority.
+                    // 2. While an active (non-quarantined) leader holds an
+                    //    unreachable active peer in `unreachable_since` on the
+                    //    path to SBR quarantine, pause renewing that peer's
+                    //    follower lease so an asymmetric `leader -> follower`
+                    //    link cannot renew its lease 1 ms before `QuarantineNode`.
+                    let suppress_for_quarantine = !self.is_self_quarantined()
+                        && self.unreachable_since.contains_key(&NodeId(to))
+                        && match &self.topology {
+                            TopologyEngine::RaftCp(r) => r
+                                .state_machine()
+                                .topology()
+                                .nodes()
+                                .get(&to)
+                                .is_some_and(|n| n.active),
+                            _ => false,
+                        };
+                    if self.has_leader_quorum_contact(now_ns)
+                        && !suppress_for_quarantine
+                        && let Some(addr) = self.peer_addr_for(NodeId(to), EndpointRole::Raft)
+                    {
                         let msg = RaftWireMsg::AppendEntries {
                             term,
                             leader_id,
@@ -2610,6 +2926,20 @@ impl ClusterControlPlane {
                     leader_id,
                     term,
                 } => {
+                    if role == RaftRole::Leader {
+                        if let TopologyEngine::RaftCp(ref r) = self.topology {
+                            self.leader_barrier_index = Some((term, r.last_log_index()));
+                        }
+                        // Reset unreachable timers on new leadership so a freshly
+                        // elected leader always observes a full lease-safe grace
+                        // window in its own term before quarantining any peer
+                        // that might still hold a previous-term lease.
+                        for (_, since) in self.unreachable_since.values_mut() {
+                            *since = now_ns;
+                        }
+                    } else {
+                        self.leader_barrier_index = None;
+                    }
                     self.topology_gen = self.topology_gen.saturating_add(1);
                     self.record_event(
                         now_ns,
@@ -2663,22 +2993,25 @@ impl ClusterControlPlane {
                         ),
                     );
                     if migration.from_node == self.node_id.as_u32() {
+                        let to_node = NodeId(migration.to_node);
+                        let to_shard = ShardId(migration.to_shard);
                         self.drains_in_flight.insert(
                             tid,
                             DrainTracking {
                                 drain_epoch: migration.drain_epoch,
+                                to_node,
+                                to_shard,
                                 started_ns: now_ns,
                                 artifact_token: None,
                             },
                         );
-                        let to_node = NodeId(migration.to_node);
                         let to_addr = self.peer_addr_for(to_node, EndpointRole::Handoff);
                         out.push(ControlAction::TabletLifecycle(
                             TabletLifecycleAction::BeginDrain {
                                 tablet: migration.tablet,
                                 drain_epoch: migration.drain_epoch,
                                 to_node,
-                                to_shard: ShardId(migration.to_shard),
+                                to_shard,
                                 to_addr,
                             },
                         ));
@@ -2702,7 +3035,9 @@ impl ClusterControlPlane {
                         ),
                     );
                     if new_owner.node == self.node_id.as_u32() {
-                        let source = self.handoff_source_for_tablet(tid);
+                        let expected_drain = new_owner.epoch.as_u64().saturating_sub(1);
+                        let source = self.handoff_source_for_tablet(tid, Some(expected_drain));
+                        self.prune_stale_direct_handoff(tid, new_owner.epoch.as_u64());
                         out.push(ControlAction::TabletLifecycle(
                             TabletLifecycleAction::Activate {
                                 tablet,
@@ -2712,19 +3047,23 @@ impl ClusterControlPlane {
                             },
                         ));
                     } else if previous_owner.node == self.node_id.as_u32() {
+                        self.prune_stale_direct_handoff(tid, new_owner.epoch.as_u64());
                         out.push(ControlAction::TabletLifecycle(
                             TabletLifecycleAction::DropLocal { tablet },
                         ));
+                    } else {
+                        self.prune_stale_direct_handoff(tid, new_owner.epoch.as_u64());
                     }
                 }
                 TopologyEffect::AbortMigration { tablet, owner } => {
-                    self.drains_in_flight.remove(&tablet.as_u32());
+                    let tid = tablet.as_u32();
+                    self.drains_in_flight.remove(&tid);
+                    self.prune_stale_direct_handoff(tid, owner.epoch.as_u64());
                     self.record_event(
                         now_ns,
                         "abort_migration",
                         format!(
-                            "tablet-{} restored to node-{} epoch={}",
-                            tablet.as_u32(),
+                            "tablet-{tid} restored to node-{} epoch={}",
                             owner.node,
                             owner.epoch.as_u64()
                         ),

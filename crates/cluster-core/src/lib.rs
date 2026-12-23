@@ -77,7 +77,7 @@ pub use crate::partitioned::{
     AppContext, AppHttpResponse, AppOutcome, AppRequest, AppResponse, ClusterAction, ClusterEngine,
     ClusterSafetyViolation, KeyRoute, KvApp, KvOp, KvOpKind, KvOutcome, KvPartition,
     LinearizabilityError, LinearizabilityHistory, LocalShardEngine, MetalApp, PartitionHandle,
-    PartitionState, PartitionedApp, RemoteShardTabletMeta, ShardEffect, ShardTopologySnapshot,
-    SimAppCluster, SimFaultConfig, TabletData, TabletStore, tablet_snapshot_key,
-    tablet_snapshot_prefix,
+    PartitionState, PartitionedApp, RemoteShardTabletMeta, SetHistory, SetOp, SetOpKind,
+    SetOutcome, ShardEffect, ShardTopologySnapshot, SimAppCluster, SimFaultConfig, TabletData,
+    TabletStore, parse_snapshot_key_epoch, tablet_snapshot_key, tablet_snapshot_prefix,
 };

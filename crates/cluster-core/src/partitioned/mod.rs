@@ -21,12 +21,12 @@ pub use self::{
     engine::{AppHttpResponse, ClusterAction, ClusterEngine},
     linearizability::{
         ClusterSafetyViolation, KvOp, KvOpKind, KvOutcome, LinearizabilityError,
-        LinearizabilityHistory,
+        LinearizabilityHistory, SetHistory, SetOp, SetOpKind, SetOutcome,
     },
     shard::{LocalShardEngine, RemoteShardTabletMeta, ShardEffect, ShardTopologySnapshot},
     sim::{SimAppCluster, SimFaultConfig},
     tablet_store::{
-        KvPartition, PartitionState, TabletData, TabletStore, tablet_snapshot_key,
-        tablet_snapshot_prefix,
+        KvPartition, PartitionState, TabletData, TabletStore, parse_snapshot_key_epoch,
+        tablet_snapshot_key, tablet_snapshot_prefix,
     },
 };

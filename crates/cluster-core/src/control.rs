@@ -197,6 +197,16 @@ pub struct ClusterControlPlane {
     voter_contacts: BTreeMap<u32, (u64, u64)>,
     leader_barrier_index: Option<(u64, u64)>,
     last_leader_contact_ns: Option<(u64, u64)>,
+    /// Highest `(term, leader_commit)` observed in `AppendEntries`, preventing
+    /// delayed or duplicated older-commit packets from renewing follower leases.
+    highest_seen_leader_commit: Option<(u64, u64)>,
+    /// Local timestamp (`now_ns`) of the last `AppendEntries` sent to each peer,
+    /// used to enforce a strict lease-expiry cooldown after applying `QuarantineNode`.
+    last_sent_ae_to: BTreeMap<u32, u64>,
+    /// Earliest local timestamp (`now_ns`) at which tablets owned by a quarantined
+    /// node may be reassigned without risking lease overlap with a delayed
+    /// prior-term `QuarantineNode` commit.
+    quarantined_rebalance_after: BTreeMap<u32, u64>,
     /// Timestamp of the last valid leader RPC (`AppendEntries` or `InstallSnapshot`)
     /// at `current_term`, used exclusively for Raft §4.2.3 disruptive-`RequestVote`
     /// suppression without relaxing `last_leader_contact_ns` read/write fencing.
@@ -360,7 +370,7 @@ impl ClusterControlPlane {
                     election_timeout_max: Duration::from_millis(800),
                     heartbeat_interval: Duration::from_millis(80),
                     max_entries_per_rpc: 16,
-                    ..RaftConfig::default()
+                    snapshot_threshold: 64,
                 };
                 let raft_now = RaftInstant::from_nanos(now_ns);
                 let recovered = persisted_raft_bytes.and_then(decode_persistent_state);
@@ -438,6 +448,9 @@ impl ClusterControlPlane {
             voter_contacts: BTreeMap::new(),
             leader_barrier_index: None,
             last_leader_contact_ns: None,
+            highest_seen_leader_commit: None,
+            last_sent_ae_to: BTreeMap::new(),
+            quarantined_rebalance_after: BTreeMap::new(),
             last_raft_leader_rx_ns: None,
             last_quorum_lease_valid: initial_quorum_valid,
             drains_in_flight: BTreeMap::new(),
@@ -680,7 +693,8 @@ impl ClusterControlPlane {
             }
             if let Some(&(t, ts)) = self.voter_contacts.get(&v)
                 && t == cur_term
-                && now_ns.saturating_sub(ts) <= lease_ns
+                && now_ns >= ts
+                && (now_ns - ts) <= lease_ns
             {
                 fresh += 1;
             }
@@ -728,9 +742,77 @@ impl ClusterControlPlane {
                     && !r.is_awaiting_snapshot()
                     && self
                         .last_leader_contact_ns
-                        .is_some_and(|(t, ts)| t == cur_term && now_ns.saturating_sub(ts) <= lease_ns)
+                        .is_some_and(|(t, ts)| t == cur_term && now_ns >= ts && (now_ns - ts) <= lease_ns)
             }
             RaftRole::Candidate => false,
+        }
+    }
+
+    /// Monotonic deadline (in local node nanoseconds) after which this node's
+    /// `RaftCp` quorum contact lease expires unless renewed by Core 0.
+    ///
+    /// Returns:
+    /// - `None` in `StaticStandalone`, `GossipAp`, or single-voter `RaftCp` mode
+    ///   (no quorum lease expiry).
+    /// - `Some(0)` when quorum is already lost, the node is self-quarantined, a
+    ///   candidate, awaiting snapshot, or a leader whose Figure 8 barrier has
+    ///   not yet been applied.
+    /// - `Some(deadline_ns)` when a valid quorum lease is held, enabling sibling
+    ///   AP RSS cores to self-fence locally if Core 0 stalls or pauses beyond
+    ///   the lease window.
+    #[must_use]
+    pub fn quorum_lease_expires_at_ns(&self) -> Option<u64> {
+        let TopologyEngine::RaftCp(ref r) = self.topology else {
+            return None;
+        };
+        let voters = r.voters();
+        if voters.len() <= 1 && r.is_voter() {
+            return None;
+        }
+        if self.is_self_quarantined() || voters.is_empty() {
+            return Some(0);
+        }
+        let cur_term = r.current_term();
+        let lease_ns = self.quorum_lease_ns();
+        match r.role() {
+            RaftRole::Candidate => Some(0),
+            RaftRole::Follower => {
+                if r.leader_id().is_none() || r.is_awaiting_snapshot() {
+                    return Some(0);
+                }
+                match self.last_leader_contact_ns {
+                    Some((t, ts)) if t == cur_term => Some(ts.saturating_add(lease_ns)),
+                    _ => Some(0),
+                }
+            }
+            RaftRole::Leader => {
+                if let Some((bt, bidx)) = self.leader_barrier_index
+                    && bt == cur_term
+                    && r.last_applied() < bidx
+                {
+                    return Some(0);
+                }
+                let self_id = self.node_id.as_u32();
+                let mut contacts: Vec<u64> = Vec::with_capacity(voters.len());
+                for &v in voters {
+                    if v == self_id {
+                        contacts.push(u64::MAX);
+                    } else if let Some(&(t, ts)) = self.voter_contacts.get(&v)
+                        && t == cur_term
+                    {
+                        contacts.push(ts);
+                    } else {
+                        contacts.push(0);
+                    }
+                }
+                contacts.sort_unstable_by(|a, b| b.cmp(a));
+                let quorum_ts = contacts[voters.len() / 2];
+                if quorum_ts == 0 {
+                    Some(0)
+                } else {
+                    Some(quorum_ts.saturating_add(lease_ns))
+                }
+            }
         }
     }
 
@@ -1985,7 +2067,12 @@ impl ClusterControlPlane {
                         && r.current_term() == term
                     {
                         self.last_raft_leader_rx_ns = Some((term, now_ns));
-                        if !r.is_awaiting_snapshot() && r.last_applied() >= leader_commit {
+                        let high_commit = match self.highest_seen_leader_commit {
+                            Some((t, c)) if t == term => c.max(leader_commit),
+                            _ => leader_commit,
+                        };
+                        self.highest_seen_leader_commit = Some((term, high_commit));
+                        if !r.is_awaiting_snapshot() && r.last_applied() >= high_commit {
                             self.last_leader_contact_ns = Some((term, now_ns));
                         }
                     }
@@ -2041,6 +2128,22 @@ impl ClusterControlPlane {
                     // which may still lag `leader_commit`. The follow-up `AppendEntries`
                     // with `last_applied >= leader_commit` grants the quorum lease once
                     // the follower is genuinely caught up.
+                    let sbr_floor_ns = self.quorum_lease_ns().saturating_mul(3);
+                    if let TopologyEngine::RaftCp(ref r) = self.topology {
+                        let q_ids: Vec<u32> = r
+                            .state_machine()
+                            .topology()
+                            .nodes()
+                            .iter()
+                            .filter(|(_, n)| !n.active && n.quarantined_epoch.is_some())
+                            .map(|(&id, _)| id)
+                            .collect();
+                        for qid in q_ids {
+                            self.quarantined_rebalance_after
+                                .entry(qid)
+                                .or_insert_with(|| now_ns.saturating_add(sbr_floor_ns));
+                        }
+                    }
                 }
                 self.refresh_cached_table();
                 if self.cached_table != prev_table {
@@ -2625,15 +2728,20 @@ impl ClusterControlPlane {
             self.process_raft_actions(acts, now_ns, out);
         }
 
-        // 5. Auto-commit Phase 1 drains whose outgoing owner is quarantined/inactive.
+        // 5. Auto-commit Phase 1 drains whose outgoing owner is quarantined/inactive
+        //    (respecting any post-quarantine lease-expiry cooldown).
         let auto_commit: Vec<(u32, RouteEpoch)> = match &self.topology {
             TopologyEngine::RaftCp(r) => {
                 let topo = r.state_machine().topology();
                 topo.draining()
                     .values()
                     .filter(|m| {
-                        let owner_inactive =
-                            topo.nodes().get(&m.from_node).is_none_or(|n| !n.active);
+                        let fence_active = self
+                            .quarantined_rebalance_after
+                            .get(&m.from_node)
+                            .is_some_and(|&safe_at| now_ns < safe_at);
+                        let owner_inactive = !fence_active
+                            && topo.nodes().get(&m.from_node).is_none_or(|n| !n.active);
                         let local_ready = self
                             .drains_in_flight
                             .get(&m.tablet.as_u32())
@@ -2691,6 +2799,13 @@ impl ClusterControlPlane {
             let from_node = self
                 .tablet_owner(tid.as_u32())
                 .map_or(self.node_id, |o| o.node);
+            if self
+                .quarantined_rebalance_after
+                .get(&from_node.as_u32())
+                .is_some_and(|&safe_at| now_ns < safe_at)
+            {
+                continue;
+            }
             if let Some(ref hook) = self.policy_hook
                 && let Err(reason) = hook.allow_migration(tid.as_u32(), from_node, NodeId(to_node))
             {
@@ -2865,6 +2980,7 @@ impl ClusterControlPlane {
                         && !suppress_for_quarantine
                         && let Some(addr) = self.peer_addr_for(NodeId(to), EndpointRole::Raft)
                     {
+                        self.last_sent_ae_to.insert(to, now_ns);
                         let msg = RaftWireMsg::AppendEntries {
                             term,
                             leader_id,
@@ -3010,6 +3126,7 @@ impl ClusterControlPlane {
                     node_id,
                     num_shards,
                 } => {
+                    self.quarantined_rebalance_after.remove(&node_id);
                     self.record_event(
                         now_ns,
                         "node_registered",
@@ -3022,7 +3139,17 @@ impl ClusterControlPlane {
                 } => {
                     let swim_acts = self.swim.quarantine_node(node_id, node_epoch);
                     self.process_swim_actions(swim_acts, now_ns, out);
-                    self.unreachable_since.remove(&NodeId(node_id));
+                    let was_unreach = self.unreachable_since.remove(&NodeId(node_id));
+                    let sbr_floor_ns = self.quorum_lease_ns().saturating_mul(3);
+                    let last_ae = self.last_sent_ae_to.get(&node_id).copied().unwrap_or(0);
+                    let safe_reassign_at = match was_unreach {
+                        Some((_, unreach_ts)) if last_ae <= unreach_ts => {
+                            unreach_ts.saturating_add(sbr_floor_ns)
+                        }
+                        _ => now_ns.saturating_add(sbr_floor_ns),
+                    };
+                    self.quarantined_rebalance_after
+                        .insert(node_id, safe_reassign_at);
                     self.record_event(
                         now_ns,
                         "node_quarantined",

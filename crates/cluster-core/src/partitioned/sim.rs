@@ -130,6 +130,10 @@ pub struct SimAppCluster<A: PartitionedApp> {
     next_seq: u64,
     isolated_nodes: BTreeSet<u32>,
     dropped_links: BTreeSet<(u32, u32)>,
+    paused_nodes: BTreeSet<u32>,
+    paused_inbox: BTreeMap<u32, Vec<PendingPacket>>,
+    disk_fail_nodes: BTreeSet<u32>,
+    unpersisted_raft_nodes: BTreeSet<u32>,
     clock_drift_ppm: BTreeMap<u32, i32>,
     pending_packets: Vec<PendingPacket>,
     pending_s3: Vec<PendingS3>,
@@ -166,6 +170,10 @@ impl<A: PartitionedApp> SimAppCluster<A> {
             next_seq: 1,
             isolated_nodes: BTreeSet::new(),
             dropped_links: BTreeSet::new(),
+            paused_nodes: BTreeSet::new(),
+            paused_inbox: BTreeMap::new(),
+            disk_fail_nodes: BTreeSet::new(),
+            unpersisted_raft_nodes: BTreeSet::new(),
             clock_drift_ppm: BTreeMap::new(),
             pending_packets: Vec::new(),
             pending_s3: Vec::new(),
@@ -406,6 +414,126 @@ impl<A: PartitionedApp> SimAppCluster<A> {
             .insert(node_id, drift_ppm.clamp(-500_000, 1_000_000));
     }
 
+    /// Injects an instantaneous forward or backward local clock jump (`clock-jump` /
+    /// `clock-strobe` nemesis) on `node_id`.
+    pub fn jump_node_clock_ms(&mut self, node_id: u32, delta_ms: i64) {
+        if let Some(node) = self.nodes.get_mut(&node_id) {
+            let delta_ns = i128::from(delta_ms).saturating_mul(1_000_000);
+            let next = (i128::from(node.local_now_ns) + delta_ns).max(1) as u64;
+            node.local_now_ns = next;
+        }
+    }
+
+    /// Simulates a `SIGSTOP` / GC / hypervisor vCPU freeze on `node_id`.
+    ///
+    /// While paused, `node_id`'s local clock keeps advancing, ticks are suspended,
+    /// HTTP requests return `503`, and inbound control packets queue in the OS
+    /// receive buffer until [`Self::resume_node`] delivers them in a burst.
+    pub fn pause_node(&mut self, node_id: u32) {
+        if self.nodes.contains_key(&node_id) {
+            self.paused_nodes.insert(node_id);
+        }
+    }
+
+    /// Simulates `SIGCONT` on a paused node, immediately flushing buffered
+    /// inbound control packets in arrival order.
+    pub fn resume_node(&mut self, node_id: u32) {
+        if !self.paused_nodes.remove(&node_id) {
+            return;
+        }
+        let buffered = self.paused_inbox.remove(&node_id).unwrap_or_default();
+        let mut queue = Vec::new();
+        for pkt in buffered {
+            if self.is_link_dropped(pkt.from_id, pkt.target_id) {
+                continue;
+            }
+            if let Some(dst) = self.nodes.get_mut(&node_id) {
+                let local_ns = dst.local_now_ns;
+                for next in dst.engine.on_control_packet(
+                    pkt.from_addr,
+                    pkt.channel,
+                    &pkt.payload,
+                    local_ns,
+                ) {
+                    queue.push((node_id, next));
+                }
+            }
+        }
+        if !queue.is_empty() {
+            self.drain_actions(queue);
+        }
+    }
+
+    /// Returns `true` if `node_id` is currently frozen (`SIGSTOP`).
+    #[must_use]
+    pub fn is_node_paused(&self, node_id: u32) -> bool {
+        self.paused_nodes.contains(&node_id)
+    }
+
+    /// Toggles simulated disk `EIO` / LazyFS write failure on `node_id`.
+    ///
+    /// While active, `PersistRaftState` fails without updating durable disk
+    /// storage and subsequent outbound Raft RPCs from `node_id` are suppressed
+    /// fail-closed until a later persist succeeds.
+    pub fn set_disk_fail(&mut self, node_id: u32, fail: bool) {
+        if fail {
+            self.disk_fail_nodes.insert(node_id);
+        } else {
+            self.disk_fail_nodes.remove(&node_id);
+        }
+    }
+
+    /// Flips a byte inside `node_id`'s durable Raft WAL blob (`bitflip-wal` nemesis)
+    /// to test fail-closed CRC32C detection on restart.
+    pub fn corrupt_raft_state(&mut self, node_id: u32) -> bool {
+        let Some(disk) = self.disks.get_mut(&node_id) else {
+            return false;
+        };
+        let Some(ref mut raw) = disk.raft_state else {
+            return false;
+        };
+        if raw.is_empty() {
+            return false;
+        }
+        let mid = raw.len() / 2;
+        raw[mid] ^= 0x5A;
+        true
+    }
+
+    /// Validates `node_id`'s persisted Raft state blob CRC32C without booting.
+    /// Returns `None` if no Raft state was persisted yet, `Some(true)` if intact,
+    /// or `Some(false)` if corrupted.
+    #[must_use]
+    pub fn persisted_raft_state_valid(&self, node_id: u32) -> Option<bool> {
+        let raw = self.disks.get(&node_id)?.raft_state.as_deref()?;
+        Some(crate::wire::decode_persistent_state(raw).is_some())
+    }
+
+    /// Enqueues a synthetic delayed S3 PUT (used to reproduce Bufstream-style
+    /// delayed stale-epoch PUT resurrection attacks deterministically).
+    pub fn s3_put_delayed(
+        &mut self,
+        node_id: u32,
+        tablet_id: u32,
+        key: String,
+        bytes: Vec<u8>,
+        deliver_at_ns: u64,
+    ) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.pending_s3.push(PendingS3 {
+            deliver_at_ns,
+            seq,
+            node_id,
+            kind: PendingS3Kind::Put {
+                tablet_id,
+                key,
+                bytes,
+                for_drain_epoch: None,
+            },
+        });
+    }
+
     /// Boots a node with an explicit [`ClusterBootConfig`], local [`IpAddr`], and `epoch`.
     pub fn add_node_with_config(&mut self, cfg: ClusterBootConfig, local_ip: IpAddr, epoch: u64) {
         self.add_node_with_persisted(cfg, local_ip, epoch, None);
@@ -474,6 +602,9 @@ impl<A: PartitionedApp> SimAppCluster<A> {
     /// durable simulated Raft/WAL disk for [`Self::restart_node`]).
     pub fn kill_node(&mut self, node_id: u32) {
         self.nodes.remove(&node_id);
+        self.paused_nodes.remove(&node_id);
+        self.paused_inbox.remove(&node_id);
+        self.unpersisted_raft_nodes.remove(&node_id);
         self.pending_packets.retain(|p| p.target_id != node_id);
         self.pending_s3.retain(|s| s.node_id != node_id);
     }
@@ -542,6 +673,48 @@ impl<A: PartitionedApp> SimAppCluster<A> {
                 if a != b {
                     self.dropped_links.insert((a, b));
                     self.dropped_links.insert((b, a));
+                }
+            }
+        }
+    }
+
+    /// Classic Jepsen `bridge` partition (`group_a <-> bridge <-> group_b`):
+    /// `group_a` and `group_b` cannot talk directly, while `bridge` sees both.
+    pub fn partition_bridge(&mut self, group_a: &[u32], bridge: u32, group_b: &[u32]) {
+        self.heal_all_partitions();
+        for &a in group_a {
+            if a == bridge {
+                continue;
+            }
+            for &b in group_b {
+                if b == bridge || a == b {
+                    continue;
+                }
+                self.dropped_links.insert((a, b));
+                self.dropped_links.insert((b, a));
+            }
+        }
+    }
+
+    /// Classic Jepsen `majorities-ring` partition over `ring`: every node can
+    /// communicate ONLY with its two immediate neighbors in the circular ring,
+    /// so in a 5-node ring every node sees an overlapping 3-node majority.
+    pub fn partition_majorities_ring(&mut self, ring: &[u32]) {
+        self.heal_all_partitions();
+        let n = ring.len();
+        if n < 4 {
+            return;
+        }
+        for i in 0..n {
+            let prev = ring[(i + n - 1) % n];
+            let next = ring[(i + 1) % n];
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                let peer = ring[j];
+                if peer != prev && peer != next {
+                    self.dropped_links.insert((ring[i], peer));
                 }
             }
         }
@@ -758,9 +931,12 @@ impl<A: PartitionedApp> SimAppCluster<A> {
         // 2. Deliver due delayed S3 callbacks.
         self.deliver_due_s3(&mut queue);
 
-        // 3. Tick all online nodes.
+        // 3. Tick all online, non-paused nodes.
         let ids: Vec<u32> = self.nodes.keys().copied().collect();
         for id in ids {
+            if self.paused_nodes.contains(&id) {
+                continue;
+            }
             if let Some(node) = self.nodes.get_mut(&id) {
                 let local_ns = node.local_now_ns;
                 let local_ms = local_ns / 1_000_000;
@@ -778,6 +954,9 @@ impl<A: PartitionedApp> SimAppCluster<A> {
     /// Sends an HTTP request to `node_id`, transparently following [`AppOutcome::Forward`]
     /// while strictly respecting network partitions between `node_id` and `owner_node`.
     pub fn http(&mut self, node_id: u32, method: &str, raw_path: &str, body: &[u8]) -> AppResponse {
+        if self.paused_nodes.contains(&node_id) {
+            return AppResponse::service_unavailable("node paused");
+        }
         let path = raw_path.split('?').next().unwrap_or(raw_path);
         let req = AppRequest::new(method, path, raw_path, body);
         let (outcome, actions) = {
@@ -794,7 +973,8 @@ impl<A: PartitionedApp> SimAppCluster<A> {
         match outcome {
             AppOutcome::Respond(resp) => resp,
             AppOutcome::Forward { owner_node, .. } => {
-                if self.is_link_dropped(node_id, owner_node)
+                if self.paused_nodes.contains(&owner_node)
+                    || self.is_link_dropped(node_id, owner_node)
                     || self.is_link_dropped(owner_node, node_id)
                 {
                     return AppResponse::service_unavailable("forwarded peer partitioned");
@@ -872,6 +1052,13 @@ impl<A: PartitionedApp> SimAppCluster<A> {
         due.sort_by_key(|p| (p.deliver_at_ns, p.seq));
         for pkt in due {
             if self.is_link_dropped(pkt.from_id, pkt.target_id) {
+                continue;
+            }
+            if self.paused_nodes.contains(&pkt.target_id) {
+                let inbox = self.paused_inbox.entry(pkt.target_id).or_default();
+                if inbox.len() < 256 {
+                    inbox.push(pkt);
+                }
                 continue;
             }
             if let Some(dst) = self.nodes.get_mut(&pkt.target_id) {
@@ -994,8 +1181,11 @@ impl<A: PartitionedApp> SimAppCluster<A> {
             cursor += 1;
             match act {
                 ClusterAction::PersistRaftState { bytes } => {
-                    if let Some(disk) = self.disks.get_mut(&from_id) {
+                    if self.disk_fail_nodes.contains(&from_id) {
+                        self.unpersisted_raft_nodes.insert(from_id);
+                    } else if let Some(disk) = self.disks.get_mut(&from_id) {
                         disk.raft_state = Some(bytes);
+                        self.unpersisted_raft_nodes.remove(&from_id);
                     }
                 }
                 ClusterAction::PersistTabletWal {
@@ -1003,7 +1193,9 @@ impl<A: PartitionedApp> SimAppCluster<A> {
                     lsn,
                     payload,
                 } => {
-                    if let Some(disk) = self.disks.get_mut(&from_id) {
+                    if !self.disk_fail_nodes.contains(&from_id)
+                        && let Some(disk) = self.disks.get_mut(&from_id)
+                    {
                         if disk.tablet_wal.is_empty() {
                             disk.tablet_wal
                                 .extend_from_slice(&encode_segment_header());
@@ -1023,6 +1215,9 @@ impl<A: PartitionedApp> SimAppCluster<A> {
                     self.deliver_packet(from_id, to, ControlChannel::Swim, payload, &mut queue);
                 }
                 ClusterAction::SendRaftUdp { to, payload } => {
+                    if self.unpersisted_raft_nodes.contains(&from_id) {
+                        continue;
+                    }
                     self.deliver_packet(from_id, to, ControlChannel::Raft, payload, &mut queue);
                 }
                 ClusterAction::SendHandoff { to, payload } => {
@@ -1158,6 +1353,21 @@ impl<A: PartitionedApp> SimAppCluster<A> {
                     channel: delivered_chan,
                     payload: delivered_payload.clone(),
                 });
+            } else if self.paused_nodes.contains(&tid) {
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.saturating_add(1);
+                let inbox = self.paused_inbox.entry(tid).or_default();
+                if inbox.len() < 256 {
+                    inbox.push(PendingPacket {
+                        deliver_at_ns: self.now_ns,
+                        seq,
+                        from_id,
+                        from_addr,
+                        target_id: tid,
+                        channel: delivered_chan,
+                        payload: delivered_payload.clone(),
+                    });
+                }
             } else if let Some(dst) = self.nodes.get_mut(&tid) {
                 let local_ns = dst.local_now_ns;
                 for next in dst.engine.on_control_packet(

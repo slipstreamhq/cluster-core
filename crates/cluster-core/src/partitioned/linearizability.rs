@@ -31,6 +31,15 @@ pub enum KvOpKind {
         /// Logical routing key.
         key: String,
     },
+    /// Atomic compare-and-swap (`PUT /kv/<key>?cas=<expected>`).
+    Cas {
+        /// Logical routing key.
+        key: String,
+        /// Expected current register value (`None` = key must be absent).
+        expected: Option<Vec<u8>>,
+        /// Replacement value written iff current state equals `expected`.
+        new_value: Vec<u8>,
+    },
 }
 
 impl KvOpKind {
@@ -38,7 +47,7 @@ impl KvOpKind {
     #[must_use]
     pub fn key(&self) -> &str {
         match self {
-            Self::Put { key, .. } | Self::Get { key } => key,
+            Self::Put { key, .. } | Self::Get { key } | Self::Cas { key, .. } => key,
         }
     }
 }
@@ -50,11 +59,15 @@ pub enum KvOutcome {
     PutOk,
     /// Read completed with `200 OK` (`Some(bytes)`) or `404 Not Found` (`None`).
     GetOk(Option<Vec<u8>>),
+    /// Atomic CAS succeeded (`200 OK`): state equaled `expected` and became `new_value`.
+    CasOk,
+    /// Atomic CAS observed mismatch (`412 Precondition Failed`): state did NOT equal `expected`.
+    CasFailed,
     /// Operation was cleanly rejected (`503 quorum_lost`, `503 hydrating`, `409 not_owner`)
     /// without mutating state.
     Rejected,
     /// Operation ended indeterminately (e.g. client timeout or connection reset
-    /// during a crash/partition): a `Put` MAY or MAY NOT have taken effect.
+    /// during a crash/partition): a `Put` or `Cas` MAY or MAY NOT have taken effect.
     Indeterminate,
 }
 
@@ -180,6 +193,24 @@ impl LinearizabilityHistory {
             .count()
     }
 
+    /// Counts operations with [`KvOutcome::CasOk`].
+    #[must_use]
+    pub fn ok_cas(&self) -> usize {
+        self.ops
+            .iter()
+            .filter(|op| matches!(op.outcome, KvOutcome::CasOk))
+            .count()
+    }
+
+    /// Counts operations with [`KvOutcome::CasFailed`].
+    #[must_use]
+    pub fn failed_cas(&self) -> usize {
+        self.ops
+            .iter()
+            .filter(|op| matches!(op.outcome, KvOutcome::CasFailed))
+            .count()
+    }
+
     /// Counts operations rejected fail-closed (`503` / `409`).
     #[must_use]
     pub fn rejected_ops(&self) -> usize {
@@ -221,6 +252,16 @@ enum RegEventKind {
     Put,
     IndeterminatePut,
     Get,
+    CasOk,
+    CasFailed,
+    IndeterminateCas,
+}
+
+impl RegEventKind {
+    #[inline]
+    const fn is_optional(self) -> bool {
+        matches!(self, Self::IndeterminatePut | Self::IndeterminateCas)
+    }
 }
 
 struct RegOp<'a> {
@@ -230,6 +271,8 @@ struct RegOp<'a> {
     kind: RegEventKind,
     /// Encoded value ID (`0` = `None` / absent, `1..` = interned byte slice).
     val_id: u32,
+    /// Encoded expected value ID for CAS operations (`0` = `None` / absent).
+    expected_id: u32,
     raw: &'a KvOp,
 }
 
@@ -266,6 +309,7 @@ fn check_single_key_linearizability<'a>(
                     complete_ns: op.complete_ns,
                     kind: RegEventKind::Put,
                     val_id: vid,
+                    expected_id: 0,
                     raw: op,
                 });
             }
@@ -277,6 +321,7 @@ fn check_single_key_linearizability<'a>(
                     complete_ns: op.complete_ns,
                     kind: RegEventKind::IndeterminatePut,
                     val_id: vid,
+                    expected_id: 0,
                     raw: op,
                 });
             }
@@ -291,6 +336,68 @@ fn check_single_key_linearizability<'a>(
                     complete_ns: op.complete_ns,
                     kind: RegEventKind::Get,
                     val_id: vid,
+                    expected_id: 0,
+                    raw: op,
+                });
+            }
+            (
+                KvOpKind::Cas {
+                    expected,
+                    new_value,
+                    ..
+                },
+                KvOutcome::CasOk,
+            ) => {
+                let exp_id = match expected {
+                    Some(b) => intern(b.as_slice()),
+                    None => 0,
+                };
+                let vid = intern(new_value.as_slice());
+                reg_ops.push(RegOp {
+                    id: op.id,
+                    invoke_ns: op.invoke_ns,
+                    complete_ns: op.complete_ns,
+                    kind: RegEventKind::CasOk,
+                    val_id: vid,
+                    expected_id: exp_id,
+                    raw: op,
+                });
+            }
+            (KvOpKind::Cas { expected, .. }, KvOutcome::CasFailed) => {
+                let exp_id = match expected {
+                    Some(b) => intern(b.as_slice()),
+                    None => 0,
+                };
+                reg_ops.push(RegOp {
+                    id: op.id,
+                    invoke_ns: op.invoke_ns,
+                    complete_ns: op.complete_ns,
+                    kind: RegEventKind::CasFailed,
+                    val_id: 0,
+                    expected_id: exp_id,
+                    raw: op,
+                });
+            }
+            (
+                KvOpKind::Cas {
+                    expected,
+                    new_value,
+                    ..
+                },
+                KvOutcome::Indeterminate,
+            ) => {
+                let exp_id = match expected {
+                    Some(b) => intern(b.as_slice()),
+                    None => 0,
+                };
+                let vid = intern(new_value.as_slice());
+                reg_ops.push(RegOp {
+                    id: op.id,
+                    invoke_ns: op.invoke_ns,
+                    complete_ns: op.complete_ns,
+                    kind: RegEventKind::IndeterminateCas,
+                    val_id: vid,
+                    expected_id: exp_id,
                     raw: op,
                 });
             }
@@ -303,11 +410,9 @@ fn check_single_key_linearizability<'a>(
     }
 
     // Fast path: if all operations are strictly non-overlapping (`prev.complete_ns <= next.invoke_ns`
-    // and no indeterminate puts), verify directly in O(N) time.
+    // and no indeterminate mutations), verify directly in O(N) time.
     let strictly_sequential = reg_ops.windows(2).all(|w| w[0].complete_ns <= w[1].invoke_ns)
-        && reg_ops
-            .iter()
-            .all(|o| o.kind != RegEventKind::IndeterminatePut);
+        && reg_ops.iter().all(|o| !o.kind.is_optional());
     if strictly_sequential {
         let mut state: u32 = 0;
         for op in &reg_ops {
@@ -329,7 +434,37 @@ fn check_single_key_linearizability<'a>(
                         });
                     }
                 }
-                RegEventKind::IndeterminatePut => {}
+                RegEventKind::CasOk => {
+                    if op.expected_id != state {
+                        return Err(LinearizabilityError {
+                            key: String::from(key),
+                            op_count: reg_ops.len(),
+                            detail: format!(
+                                "sequential CAS-OK op#{} on node-{} at [{}, {}] expected state {} but current state is {}",
+                                op.id,
+                                op.raw.node_id,
+                                op.invoke_ns,
+                                op.complete_ns,
+                                op.expected_id,
+                                state
+                            ),
+                        });
+                    }
+                    state = op.val_id;
+                }
+                RegEventKind::CasFailed => {
+                    if op.expected_id == state {
+                        return Err(LinearizabilityError {
+                            key: String::from(key),
+                            op_count: reg_ops.len(),
+                            detail: format!(
+                                "sequential CAS-FAILED op#{} on node-{} at [{}, {}] spuriously failed when state equaled expected {}",
+                                op.id, op.raw.node_id, op.invoke_ns, op.complete_ns, state
+                            ),
+                        });
+                    }
+                }
+                RegEventKind::IndeterminatePut | RegEventKind::IndeterminateCas => {}
             }
         }
         return Ok(());
@@ -409,7 +544,7 @@ fn collect_segment_end_states(seg: &[RegOp<'_>], init_val: u32, out_end_states: 
 
     let mut mandatory_mask = vec![0u64; words];
     for (i, op) in seg.iter().enumerate() {
-        if op.kind != RegEventKind::IndeterminatePut {
+        if !op.kind.is_optional() {
             mandatory_mask[i / 64] |= 1u64 << (i % 64);
         }
     }
@@ -426,7 +561,7 @@ fn collect_segment_end_states(seg: &[RegOp<'_>], init_val: u32, out_end_states: 
 
     while let Some((done, cur_val)) = stack.pop() {
         // Check if every mandatory operation has been linearized.
-        // Do NOT stop early: remaining overlapping IndeterminatePuts may still
+        // Do NOT stop early: remaining overlapping optional writes may still
         // linearize after the final mandatory op and reach additional end states.
         let all_mandatory_done = done
             .iter()
@@ -444,7 +579,7 @@ fn collect_segment_end_states(seg: &[RegOp<'_>], init_val: u32, out_end_states: 
         // `invoke_ns <= min_mandatory_complete`.
         let mut min_complete = u64::MAX;
         for (i, op) in seg.iter().enumerate() {
-            if op.kind != RegEventKind::IndeterminatePut
+            if !op.kind.is_optional()
                 && (done[i / 64] & (1u64 << (i % 64))) == 0
                 && op.complete_ns < min_complete
             {
@@ -489,6 +624,18 @@ fn collect_segment_end_states(seg: &[RegOp<'_>], init_val: u32, out_end_states: 
                     }
                     cur_val
                 }
+                RegEventKind::CasOk | RegEventKind::IndeterminateCas => {
+                    if op.expected_id != cur_val {
+                        continue;
+                    }
+                    op.val_id
+                }
+                RegEventKind::CasFailed => {
+                    if op.expected_id == cur_val {
+                        continue;
+                    }
+                    cur_val
+                }
             };
 
             let mut next_done = done.clone();
@@ -500,5 +647,233 @@ fn collect_segment_end_states(seg: &[RegOp<'_>], init_val: u32, out_end_states: 
                 stack.push(key);
             }
         }
+    }
+}
+
+/// Logical Jepsen set-append operation (`POST /append/<key>` and `GET /kv/<key>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetOpKind {
+    /// Append unique `element` to the durable set stored at `key`.
+    Append {
+        /// Logical routing key.
+        key: String,
+        /// Unique element token appended.
+        element: String,
+    },
+    /// Read all elements currently present in the set stored at `key`.
+    Read {
+        /// Logical routing key.
+        key: String,
+    },
+}
+
+impl SetOpKind {
+    /// Returns the logical key targeted by this operation.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Append { key, .. } | Self::Read { key } => key,
+        }
+    }
+}
+
+/// Observed client outcome of one [`SetOpKind`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetOutcome {
+    /// Element append acknowledged (`200 OK`).
+    AppendOk,
+    /// Full set read returned `elements` (`200 OK`, or empty vec on `404`).
+    ReadOk(Vec<String>),
+    /// Operation was cleanly rejected (`503` / `409`) without mutating state.
+    Rejected,
+    /// Indeterminate outcome (timeout / network drop): an append MAY or MAY NOT have succeeded.
+    Indeterminate,
+}
+
+/// One timestamped Jepsen set-append operation record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetOp {
+    /// Unique monotonic operation ID.
+    pub id: u64,
+    /// Cluster node ID that received the request.
+    pub node_id: u32,
+    /// Global logical timestamp (ns) when invoked.
+    pub invoke_ns: u64,
+    /// Global logical timestamp (ns) when completed (`>= invoke_ns`).
+    pub complete_ns: u64,
+    /// Set operation kind.
+    pub kind: SetOpKind,
+    /// Observed client outcome.
+    pub outcome: SetOutcome,
+}
+
+/// Jepsen Set-Append / monotonic read-your-writes history checker.
+///
+/// Verifies three classic Kyle Kingsbury invariants across partitions,
+/// failovers, pauses, and S3/WAL recoveries:
+/// 1. **Zero phantom elements:** no read ever observes an element that was
+///    never attempted (or was cleanly `Rejected`).
+/// 2. **Zero lost acknowledged writes:** every `AppendOk(e)` MUST appear in
+///    every `ReadOk` invoked strictly after `AppendOk` completed.
+/// 3. **Monotonic visibility (no disappearing elements / rollback):** once any
+///    element `e` (including an `Indeterminate` append) appears in a `ReadOk`
+///    completing at `t1`, `e` MUST appear in every `ReadOk` invoked at
+///    `t2 > t1`.
+#[derive(Clone, Debug, Default)]
+pub struct SetHistory {
+    ops: Vec<SetOp>,
+    next_id: u64,
+}
+
+impl SetHistory {
+    /// Creates an empty set history.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            ops: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    /// Appends one completed set operation to the history and returns its ID.
+    pub fn record(
+        &mut self,
+        node_id: u32,
+        invoke_ns: u64,
+        complete_ns: u64,
+        kind: SetOpKind,
+        outcome: SetOutcome,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.ops.push(SetOp {
+            id,
+            node_id,
+            invoke_ns,
+            complete_ns: complete_ns.max(invoke_ns),
+            kind,
+            outcome,
+        });
+        id
+    }
+
+    /// Borrows all recorded set operations.
+    #[inline]
+    #[must_use]
+    pub fn ops(&self) -> &[SetOp] {
+        &self.ops
+    }
+
+    /// Counts acknowledged appends (`SetOutcome::AppendOk`).
+    #[must_use]
+    pub fn ok_appends(&self) -> usize {
+        self.ops
+            .iter()
+            .filter(|op| matches!(op.outcome, SetOutcome::AppendOk))
+            .count()
+    }
+
+    /// Counts completed reads (`SetOutcome::ReadOk`).
+    #[must_use]
+    pub fn ok_reads(&self) -> usize {
+        self.ops
+            .iter()
+            .filter(|op| matches!(op.outcome, SetOutcome::ReadOk(_)))
+            .count()
+    }
+
+    /// Verifies zero phantom elements, zero lost acknowledged appends, and
+    /// strict real-time monotonicity across every key in the history.
+    pub fn check(&self) -> Result<(), LinearizabilityError> {
+        let mut by_key: BTreeMap<&str, Vec<&SetOp>> = BTreeMap::new();
+        for op in &self.ops {
+            by_key.entry(op.kind.key()).or_default().push(op);
+        }
+
+        for (key, ops) in by_key {
+            let mut attempted: BTreeSet<&str> = BTreeSet::new();
+            let mut acked: Vec<(&str, &SetOp)> = Vec::new();
+            let mut reads: Vec<(&SetOp, BTreeSet<&str>)> = Vec::new();
+
+            for &op in &ops {
+                match (&op.kind, &op.outcome) {
+                    (SetOpKind::Append { element, .. }, SetOutcome::AppendOk) => {
+                        attempted.insert(element.as_str());
+                        acked.push((element.as_str(), op));
+                    }
+                    (SetOpKind::Append { element, .. }, SetOutcome::Indeterminate) => {
+                        attempted.insert(element.as_str());
+                    }
+                    (SetOpKind::Read { .. }, SetOutcome::ReadOk(elems)) => {
+                        let mut set = BTreeSet::new();
+                        for e in elems {
+                            if !attempted.contains(e.as_str()) {
+                                return Err(LinearizabilityError {
+                                    key: String::from(key),
+                                    op_count: ops.len(),
+                                    detail: format!(
+                                        "phantom element {:?} observed by READ op#{} on node-{} at [{}, {}]",
+                                        e, op.id, op.node_id, op.invoke_ns, op.complete_ns
+                                    ),
+                                });
+                            }
+                            set.insert(e.as_str());
+                        }
+                        reads.push((op, set));
+                    }
+                    _ => {}
+                }
+            }
+
+            // 1. Every acknowledged append MUST appear in every read invoked strictly after it.
+            for (elem, app_op) in &acked {
+                for (rd_op, rd_set) in &reads {
+                    if app_op.complete_ns < rd_op.invoke_ns && !rd_set.contains(elem) {
+                        return Err(LinearizabilityError {
+                            key: String::from(key),
+                            op_count: ops.len(),
+                            detail: format!(
+                                "lost acknowledged append {:?} (op#{} on node-{} completed at {}) missing from READ op#{} on node-{} invoked at {}",
+                                elem,
+                                app_op.id,
+                                app_op.node_id,
+                                app_op.complete_ns,
+                                rd_op.id,
+                                rd_op.node_id,
+                                rd_op.invoke_ns
+                            ),
+                        });
+                    }
+                }
+            }
+
+            // 2. Monotonicity: once an element appears in read r1, it MUST appear in every read r2 invoked after r1 completed.
+            for (r1, set1) in &reads {
+                for (r2, set2) in &reads {
+                    if r1.complete_ns < r2.invoke_ns {
+                        for &elem in set1 {
+                            if !set2.contains(elem) {
+                                return Err(LinearizabilityError {
+                                    key: String::from(key),
+                                    op_count: ops.len(),
+                                    detail: format!(
+                                        "element {:?} disappeared (rollback): observed by READ op#{} (node-{}, completed {}) but missing from later READ op#{} (node-{}, invoked {})",
+                                        elem,
+                                        r1.id,
+                                        r1.node_id,
+                                        r1.complete_ns,
+                                        r2.id,
+                                        r2.node_id,
+                                        r2.invoke_ns
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 }

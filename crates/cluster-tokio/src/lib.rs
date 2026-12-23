@@ -360,9 +360,28 @@ struct RecoveredWalFile {
 fn open_or_recover_wal(path: &Path) -> io::Result<RecoveredWalFile> {
     if path.exists() {
         let raw = fs::read(path)?;
-        if raw.len() >= journal_core::WAL_SEGMENT_HEADER_LEN
-            && let Ok(scan) = scan_segment(&raw, DEFAULT_MAX_FRAME_BYTES, RecoveryMode::TruncateTail)
-        {
+        if !raw.is_empty() {
+            if raw.len() < journal_core::WAL_SEGMENT_HEADER_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "corrupt truncated WAL header at {} ({} bytes < {}); refusing to wipe Raft state",
+                        path.display(),
+                        raw.len(),
+                        journal_core::WAL_SEGMENT_HEADER_LEN
+                    ),
+                ));
+            }
+            let scan = scan_segment(&raw, DEFAULT_MAX_FRAME_BYTES, RecoveryMode::TruncateTail)
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "corrupt WAL segment at {} ({e:?}); refusing to wipe Raft state",
+                            path.display()
+                        ),
+                    )
+                })?;
             let frames = scan.frames.len() as u64;
             let valid_len = scan.valid_end_offset as u64;
             let mut max_seq = 0u64;
@@ -500,6 +519,16 @@ where
         .validate_raft_persistence(cfg.data_dir.is_some())
         .map_err(|v| io::Error::new(io::ErrorKind::PermissionDenied, v.to_string()))?;
 
+    // Open & validate WAL durability BEFORE binding sockets or spawning transport tasks,
+    // so corrupt WAL fail-closed errors never leak bound listeners or background tasks.
+    let (mut wal, recovered_raft) = match &cfg.data_dir {
+        Some(dir) => {
+            let (w, rec) = LocalWalStore::open(dir)?;
+            (Some(w), rec)
+        }
+        None => (None, None),
+    };
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let mut transport = TokioControlTransport::bind_with_policy(
@@ -537,14 +566,6 @@ where
         }
         AdminMode::SharedPort => (None, Some(app_addr)),
         AdminMode::Disabled => (None, None),
-    };
-
-    let (mut wal, recovered_raft) = match &cfg.data_dir {
-        Some(dir) => {
-            let (w, rec) = LocalWalStore::open(dir)?;
-            (Some(w), rec)
-        }
-        None => (None, None),
     };
 
     let boot_instant = Instant::now();
@@ -899,11 +920,16 @@ async fn execute_actions(
     tx_packets: &mut u64,
 ) {
     // Pass 1: persist WAL frames BEFORE emitting any control packets (Raft durability invariant).
+    // Fail closed: if persisting Raft persistent state fails, suppress outbound Raft RPCs
+    // so votes/append ACKs are never emitted without durable term/vote/log storage.
+    let mut raft_persist_ok = true;
     for act in &actions {
         match act {
             ClusterAction::PersistRaftState { bytes } => {
-                if let Some(w) = wal.as_mut() {
-                    let _ = w.append_raft(bytes, now_ns);
+                if let Some(w) = wal.as_mut()
+                    && w.append_raft(bytes, now_ns).is_err()
+                {
+                    raft_persist_ok = false;
                 }
             }
             ClusterAction::PersistTabletWal {
@@ -923,6 +949,9 @@ async fn execute_actions(
     for act in actions {
         match act.into_control_envelope() {
             Ok(env) => {
+                if !raft_persist_ok && env.channel == ControlChannel::Raft {
+                    continue;
+                }
                 if transport.send_envelope(env).await.is_ok() {
                     *tx_packets = tx_packets.saturating_add(1);
                 }
@@ -1579,15 +1608,20 @@ fn status_line(code: u16) -> &'static str {
         201 => "201 Created",
         204 => "204 No Content",
         400 => "400 Bad Request",
+        401 => "401 Unauthorized",
         403 => "403 Forbidden",
         404 => "404 Not Found",
         405 => "405 Method Not Allowed",
         409 => "409 Conflict",
+        412 => "412 Precondition Failed",
         413 => "413 Payload Too Large",
+        422 => "422 Unprocessable Entity",
+        429 => "429 Too Many Requests",
         500 => "500 Internal Server Error",
         502 => "502 Bad Gateway",
         503 => "503 Service Unavailable",
-        _ => "200 OK",
+        504 => "504 Gateway Timeout",
+        _ => "502 Bad Gateway",
     }
 }
 

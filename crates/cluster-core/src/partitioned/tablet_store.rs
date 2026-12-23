@@ -177,6 +177,26 @@ impl<P: PartitionState> TabletStore<P> {
         (lsn, out)
     }
 
+    /// Encodes an empty default partition snapshot for `tablet_id` at `lsn = 0`
+    /// into a CRC32C-authenticated `journal-core` snapshot blob (used for
+    /// S3 epoch-fencing on cold or failover activation).
+    #[must_use]
+    pub fn encode_empty_snapshot(tablet_id: u32) -> Vec<u8> {
+        let persistence_id = format!("tablet-{tablet_id:04}");
+        let mut payload = Vec::new();
+        P::default().encode_snapshot(&mut payload);
+        let mut out = Vec::with_capacity(64 + payload.len());
+        let _ = encode_snapshot(
+            &persistence_id,
+            0,
+            0,
+            &payload,
+            MAX_TABLET_SNAPSHOT_BYTES,
+            &mut out,
+        );
+        out
+    }
+
     /// Validates the CRC32C frame and partition payload of `raw_snapshot`
     /// without mutating local state (used by Core 0 before forwarding an S3
     /// snapshot to a sibling RSS core so corrupt blobs fail closed and retry).
@@ -240,6 +260,16 @@ pub fn tablet_snapshot_key(cluster_name: &str, tablet_id: u32, epoch: u64, lsn: 
     format!(
         "clusters/{cluster_name}/tablets/tablet-{tablet_id:04}/epoch-{epoch:08}-lsn-{lsn:08}.snap"
     )
+}
+
+/// Parses the ownership fencing epoch from an S3 tablet snapshot key created by
+/// [`tablet_snapshot_key`] (`.../epoch-<N>-lsn-<M>.snap`).
+#[must_use]
+pub fn parse_snapshot_key_epoch(key: &str) -> Option<u64> {
+    let fname = key.rsplit('/').next()?;
+    let rest = fname.strip_prefix("epoch-")?;
+    let (epoch_str, _) = rest.split_once("-lsn-")?;
+    epoch_str.parse::<u64>().ok()
 }
 
 fn encode_entries_payload(entries: &BTreeMap<String, Vec<u8>>, out: &mut Vec<u8>) {

@@ -25,7 +25,7 @@ use std::{
 
 use cluster_core::{
     ClusterBootConfig, ClusterProfile, KvApp, KvOpKind, KvOutcome, LinearizabilityHistory,
-    PolicyHook, SeedPeer,
+    PolicyHook, SeedPeer, SetHistory, SetOpKind, SetOutcome,
 };
 use cluster_tokio::{
     TokioHostConfig, TokioQuicConfig, TokioTlsConfig, TokioTransportKind, spawn_tokio_cluster_node,
@@ -1055,4 +1055,365 @@ async fn tokio_jepsen_live_s3_503_and_corrupt_hydration_fail_closed_plus_quic_p2
     for h in qhandles {
         h.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tokio_jepsen_wal_header_bitflip_fails_closed_and_kill_all_cas_set_recovery() {
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let (s3_addr, _s3_state) = spawn_fault_s3(ip).await;
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "cluster-tokio-aphyr-wal-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).expect("create temp wal dir");
+
+    let mut port_pairs = Vec::new();
+    for _ in 0..3 {
+        port_pairs.push(reserve_udp_pair(ip).await);
+    }
+    let seeds: Vec<SeedPeer> = port_pairs
+        .iter()
+        .enumerate()
+        .map(|(i, &(sw, _))| SeedPeer {
+            node_id: (i + 1) as u32,
+            swim_addr: SocketAddr::new(ip, sw),
+        })
+        .collect();
+
+    let make_boot = |nid: u32, sw: u16, rf: u16| ClusterBootConfig {
+        cluster_name: String::from("tokio-aphyr-cold"),
+        node_id: Some(nid),
+        az: format!("az-{nid}"),
+        num_tablets: 12,
+        swim_port: sw,
+        raft_port: rf,
+        app_port: 0,
+        initial_voters: vec![1, 2, 3],
+        quarantine_grace: Duration::from_millis(800),
+        s3_checkpoint_interval: Duration::from_millis(200),
+        s3_endpoint: format!("http://{s3_addr}"),
+        s3_bucket: String::from("jepsen-cold-bkt"),
+        s3_path_style: true,
+        admin: AdminConfig::dedicated(0, "/_glommio"),
+        seeds: seeds.clone(),
+        ..Default::default()
+    };
+
+    let mut handles = Vec::new();
+    for (idx, &(sw, rf)) in port_pairs.iter().enumerate() {
+        let nid = (idx + 1) as u32;
+        let dir = base_dir.join(format!("node-{nid}"));
+        let h = spawn_tokio_cluster_node(
+            KvApp,
+            TokioHostConfig::new(make_boot(nid, sw, rf), ip)
+                .with_transport(TokioTransportKind::Udp)
+                .with_node_epoch(1)
+                .with_data_dir(dir),
+        )
+        .await
+        .expect("spawn initial node");
+        handles.push(h);
+    }
+
+    let t0 = Instant::now();
+    let mut kv_hist = LinearizabilityHistory::new();
+    let mut set_hist = SetHistory::new();
+
+    // Wait for quorum + all 12 tablets active.
+    let mut ready = false;
+    for _ in 0..100 {
+        let mut ok_nodes = 0usize;
+        for h in &handles {
+            if let Some(snap) = fetch_inspect(h.admin_addr().unwrap()).await
+                && snap.raft.leader_id.is_some()
+                && snap.raft.last_applied >= 1
+                && snap.tablets.iter().all(|t| t.state == "Active")
+            {
+                ok_nodes += 1;
+            }
+        }
+        if ok_nodes == 3 {
+            ready = true;
+            break;
+        }
+        time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(ready, "3-node WAL cluster must reach Active quorum");
+
+    // 1. Live atomic CAS + Set-Append across all 3 nodes.
+    for i in 0..6u32 {
+        let k = format!("cold-cas-{i}");
+        let v0 = format!("init-{i}");
+        let v1 = format!("v1-{i}");
+        let addr = handles[(i as usize) % 3].app_addr();
+        let nid = handles[(i as usize) % 3].node_id();
+
+        let inv = t0.elapsed().as_nanos() as u64;
+        let (st0, _) = http_call_opt(addr, "PUT", &format!("/kv/{k}?cas=__absent__"), v0.as_bytes())
+            .await
+            .expect("cas init");
+        let cmp = t0.elapsed().as_nanos() as u64;
+        assert_eq!(st0, 200);
+        kv_hist.record(
+            nid,
+            inv,
+            cmp,
+            KvOpKind::Cas {
+                key: k.clone(),
+                expected: None,
+                new_value: v0.clone().into_bytes(),
+            },
+            KvOutcome::CasOk,
+        );
+
+        let inv = t0.elapsed().as_nanos() as u64;
+        let (st1, _) = http_call_opt(addr, "PUT", &format!("/kv/{k}?cas={v0}"), v1.as_bytes())
+            .await
+            .expect("cas v1");
+        let cmp = t0.elapsed().as_nanos() as u64;
+        assert_eq!(st1, 200);
+        kv_hist.record(
+            nid,
+            inv,
+            cmp,
+            KvOpKind::Cas {
+                key: k.clone(),
+                expected: Some(v0.clone().into_bytes()),
+                new_value: v1.clone().into_bytes(),
+            },
+            KvOutcome::CasOk,
+        );
+
+        // Stale CAS with old expected value MUST fail with 412 Precondition Failed!
+        let inv = t0.elapsed().as_nanos() as u64;
+        let (st_stale, _) = http_call_opt(addr, "PUT", &format!("/kv/{k}?cas={v0}"), b"stale")
+            .await
+            .expect("cas stale");
+        let cmp = t0.elapsed().as_nanos() as u64;
+        assert_eq!(st_stale, 412);
+        kv_hist.record(
+            nid,
+            inv,
+            cmp,
+            KvOpKind::Cas {
+                key: k,
+                expected: Some(v0.into_bytes()),
+                new_value: b"stale".to_vec(),
+            },
+            KvOutcome::CasFailed,
+        );
+    }
+
+    for i in 0..6u32 {
+        let elem = format!("el-{i}");
+        let addr = handles[(i as usize) % 3].app_addr();
+        let nid = handles[(i as usize) % 3].node_id();
+        let inv = t0.elapsed().as_nanos() as u64;
+        let (st, _) = http_call_opt(addr, "POST", "/append/live-set", elem.as_bytes())
+            .await
+            .expect("append");
+        let cmp = t0.elapsed().as_nanos() as u64;
+        assert_eq!(st, 200);
+        set_hist.record(
+            nid,
+            inv,
+            cmp,
+            SetOpKind::Append {
+                key: String::from("live-set"),
+                element: elem,
+            },
+            SetOutcome::AppendOk,
+        );
+    }
+
+    // Flush checkpoints on all 3 nodes and wait briefly for S3 PUT completion.
+    for h in &handles {
+        let _ = http_call_opt(h.app_addr(), "POST", "/checkpoint", b"").await;
+    }
+    time::sleep(Duration::from_millis(350)).await;
+
+    // 2. Simultaneous `kill-all` shutdown of ALL 3 nodes!
+    for h in handles {
+        h.shutdown().await;
+    }
+    time::sleep(Duration::from_millis(100)).await;
+
+    // 3. `bitflip-wal` fail-closed test: corrupt header magic of node-3/raft.wal ->
+    //    MUST refuse to boot with ErrorKind::InvalidData (NEVER wipe into Raft amnesia!).
+    let wal3 = base_dir.join("node-3").join("raft.wal");
+    let orig_wal3 = std::fs::read(&wal3).expect("read intact node-3 raft.wal");
+    assert!(
+        orig_wal3.len() >= journal_core::WAL_SEGMENT_HEADER_LEN,
+        "node-3 raft.wal must be persisted on disk"
+    );
+    let mut corrupt_wal3 = orig_wal3.clone();
+    corrupt_wal3[0] ^= 0xFF;
+    std::fs::write(&wal3, &corrupt_wal3).expect("write corrupt header");
+
+    let (sw3, rf3) = port_pairs[2];
+    let err = spawn_tokio_cluster_node(
+        KvApp,
+        TokioHostConfig::new(make_boot(3, sw3, rf3), ip)
+            .with_transport(TokioTransportKind::Udp)
+            .with_node_epoch(2)
+            .with_data_dir(base_dir.join("node-3")),
+    )
+    .await
+    .expect_err("corrupt non-empty raft.wal header MUST fail closed");
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::InvalidData,
+        "expected InvalidData on corrupt raft.wal, got {err:?}"
+    );
+    // Verify the corrupt file was NOT wiped/truncated on disk!
+    assert_eq!(
+        std::fs::read(&wal3).expect("re-read corrupt wal"),
+        corrupt_wal3,
+        "fail-closed recovery must NOT overwrite or truncate corrupt raft.wal"
+    );
+
+    // 4. Restore intact node-3/raft.wal and cold-reboot ALL 3 nodes simultaneously!
+    std::fs::write(&wal3, &orig_wal3).expect("restore intact wal");
+    let mut rebooted = Vec::new();
+    for (idx, &(sw, rf)) in port_pairs.iter().enumerate() {
+        let nid = (idx + 1) as u32;
+        let dir = base_dir.join(format!("node-{nid}"));
+        let h = spawn_tokio_cluster_node(
+            KvApp,
+            TokioHostConfig::new(make_boot(nid, sw, rf), ip)
+                .with_transport(TokioTransportKind::Udp)
+                .with_node_epoch(2)
+                .with_data_dir(dir),
+        )
+        .await
+        .expect("cold-reboot node");
+        rebooted.push(h);
+    }
+
+    let mut cold_ready = false;
+    for _ in 0..120 {
+        let mut ok_nodes = 0usize;
+        for h in &rebooted {
+            if let Some(snap) = fetch_inspect(h.admin_addr().unwrap()).await
+                && snap.raft.leader_id.is_some()
+                && snap.tablets.iter().all(|t| t.state == "Active")
+            {
+                ok_nodes += 1;
+            }
+        }
+        if ok_nodes == 3 {
+            cold_ready = true;
+            break;
+        }
+        time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(cold_ready, "cold-rebooted 3-node cluster must re-form quorum and hydrate from S3");
+
+    // 5. Verify 100% survival of ALL CAS keys and Set-Append elements after kill-all cold reboot!
+    for i in 0..6u32 {
+        let k = format!("cold-cas-{i}");
+        let exp = format!("v1-{i}");
+        let addr = rebooted[((i + 1) as usize) % 3].app_addr();
+        let nid = rebooted[((i + 1) as usize) % 3].node_id();
+        let inv = t0.elapsed().as_nanos() as u64;
+        let (st, body) = http_call_opt(addr, "GET", &format!("/kv/{k}"), b"")
+            .await
+            .expect("get after kill-all");
+        let cmp = t0.elapsed().as_nanos() as u64;
+        assert_eq!(st, 200, "cold reboot lost key {k}!");
+        assert_eq!(body, exp.as_bytes());
+        kv_hist.record(
+            nid,
+            inv,
+            cmp,
+            KvOpKind::Get { key: k },
+            KvOutcome::GetOk(Some(body)),
+        );
+    }
+
+    // Live concurrent CAS contention race across 2 nodes on `cold-cas-0` (expecting `v1-0`):
+    // strictly ONE winner (200 OK) and ONE loser (412 Precondition Failed)!
+    let a0 = rebooted[0].app_addr();
+    let a1 = rebooted[1].app_addr();
+    let (r_a, r_b) = tokio::join!(
+        async {
+            let inv = t0.elapsed().as_nanos() as u64;
+            let res = http_call_opt(a0, "PUT", "/kv/cold-cas-0?cas=v1-0", b"race-A").await;
+            let cmp = t0.elapsed().as_nanos() as u64;
+            (inv, cmp, res)
+        },
+        async {
+            let inv = t0.elapsed().as_nanos() as u64;
+            let res = http_call_opt(a1, "PUT", "/kv/cold-cas-0?cas=v1-0", b"race-B").await;
+            let cmp = t0.elapsed().as_nanos() as u64;
+            (inv, cmp, res)
+        }
+    );
+    let (inv_a, cmp_a, res_a) = r_a;
+    let (inv_b, cmp_b, res_b) = r_b;
+    let st_a = res_a.expect("race A").0;
+    let st_b = res_b.expect("race B").0;
+    assert!(
+        (st_a == 200 && st_b == 412) || (st_a == 412 && st_b == 200),
+        "concurrent CAS race MUST have strictly one 200 winner and one 412 loser, got ({st_a}, {st_b})"
+    );
+    kv_hist.record(
+        1,
+        inv_a,
+        cmp_a,
+        KvOpKind::Cas {
+            key: String::from("cold-cas-0"),
+            expected: Some(b"v1-0".to_vec()),
+            new_value: b"race-A".to_vec(),
+        },
+        if st_a == 200 { KvOutcome::CasOk } else { KvOutcome::CasFailed },
+    );
+    kv_hist.record(
+        2,
+        inv_b,
+        cmp_b,
+        KvOpKind::Cas {
+            key: String::from("cold-cas-0"),
+            expected: Some(b"v1-0".to_vec()),
+            new_value: b"race-B".to_vec(),
+        },
+        if st_b == 200 { KvOutcome::CasOk } else { KvOutcome::CasFailed },
+    );
+
+    let inv = t0.elapsed().as_nanos() as u64;
+    let (st_set, body_set) = http_call_opt(rebooted[2].app_addr(), "GET", "/kv/live-set", b"")
+        .await
+        .expect("get live-set after kill-all");
+    let cmp = t0.elapsed().as_nanos() as u64;
+    assert_eq!(st_set, 200);
+    let elems: Vec<String> = core::str::from_utf8(&body_set)
+        .unwrap()
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    assert_eq!(elems.len(), 6, "all 6 set elements must survive kill-all: {elems:?}");
+    set_hist.record(
+        3,
+        inv,
+        cmp,
+        SetOpKind::Read {
+            key: String::from("live-set"),
+        },
+        SetOutcome::ReadOk(elems),
+    );
+
+    kv_hist
+        .check()
+        .expect("live Tokio kill-all + CAS contention history must linearize");
+    set_hist
+        .check()
+        .expect("live Tokio kill-all Set-Append history must be monotonic with zero lost writes");
+
+    for h in rebooted {
+        h.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&base_dir);
 }

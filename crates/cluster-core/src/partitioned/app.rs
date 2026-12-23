@@ -412,7 +412,7 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
                 !engine.control().has_quorum_lease(self.now_ns)
                     || engine.control().is_self_quarantined()
             }
-            AppContextBackend::Shard { shard, .. } => shard.topology().quorum_lost,
+            AppContextBackend::Shard { shard, .. } => shard.topology().is_quorum_lost(self.now_ns),
         }
     }
 
@@ -538,7 +538,7 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
                 })
             }
             AppContextBackend::Shard { shard, effects } => {
-                if shard.topology().quorum_lost {
+                if shard.topology().is_quorum_lost(self.now_ns) {
                     return KeyRoute::Unavailable;
                 }
                 let local_node = NodeId(shard.topology().node_id);
@@ -649,7 +649,7 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
             }
             AppContextBackend::Shard { shard, .. } => {
                 let topo = shard.topology();
-                if topo.quorum_lost {
+                if topo.is_quorum_lost(self.now_ns) {
                     return Vec::new();
                 }
                 let local_node = NodeId(topo.node_id);
@@ -695,7 +695,7 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
             }
             AppContextBackend::Shard { shard, .. } => {
                 let topo = shard.topology();
-                if topo.quorum_lost {
+                if topo.is_quorum_lost(self.now_ns) {
                     return Vec::new();
                 }
                 let local_node = NodeId(topo.node_id);
@@ -745,7 +745,8 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
                 })
             }
             AppContextBackend::Shard { shard, effects } => {
-                if !shard.owns_tablet_slot(tablet_id) || shard.topology().quorum_lost {
+                if !shard.owns_tablet_slot(tablet_id) || shard.topology().is_quorum_lost(self.now_ns)
+                {
                     return None;
                 }
                 let epoch = {
@@ -862,7 +863,20 @@ pub trait PartitionedApp: Default + fmt::Debug + 'static {
 /// Compatibility alias preserving the `MetalApp` name across bare-metal crates.
 pub use PartitionedApp as MetalApp;
 
+fn query_param<'a>(raw_path: &'a str, name: &str) -> Option<&'a str> {
+    let (_, qs) = raw_path.split_once('?')?;
+    for pair in qs.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == name
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
 /// Built-in partitioned key-value [`PartitionedApp`] (`GET /`, `GET/PUT /kv/<key>`,
+/// atomic CAS `PUT /kv/<key>?cas=<expected>`, set-append `POST /append/<key>`,
 /// `POST /checkpoint`) with transparent cross-node forwarding.
 #[derive(Clone, Debug, Default)]
 pub struct KvApp;
@@ -883,6 +897,7 @@ impl PartitionedApp for KvApp {
             #[derive(Serialize)]
             struct Endpoints {
                 kv: &'static str,
+                append: &'static str,
                 checkpoint: &'static str,
             }
             #[derive(Serialize)]
@@ -905,7 +920,8 @@ impl PartitionedApp for KvApp {
                 topology_epoch: ctx.topology_epoch(),
                 num_tablets: ctx.num_tablets(),
                 endpoints: Endpoints {
-                    kv: "GET/PUT /kv/<key>",
+                    kv: "GET/PUT /kv/<key>[?cas=<expected|__absent__>]",
+                    append: "POST /append/<key>",
                     checkpoint: "POST /checkpoint",
                 },
             })
@@ -924,6 +940,109 @@ impl PartitionedApp for KvApp {
             })
             .unwrap_or_else(|_| b"{}".to_vec());
             return AppOutcome::Respond(AppResponse::ok_json(body));
+        }
+
+        if let Some(key) = req.path.strip_prefix("/append/") {
+            if req.method != "POST" {
+                return AppOutcome::Respond(AppResponse::method_not_allowed());
+            }
+            if key.is_empty() || key.len() > 256 {
+                return AppOutcome::Respond(AppResponse::bad_request("invalid key"));
+            }
+            let Ok(elem) = core::str::from_utf8(req.body) else {
+                return AppOutcome::Respond(AppResponse::bad_request("non-utf8 element"));
+            };
+            if elem.is_empty() || elem.contains(',') || elem.contains('\n') || elem.contains('\r') {
+                return AppOutcome::Respond(AppResponse::bad_request("invalid element"));
+            }
+            let node_id = ctx.node_id();
+            return match ctx.route_key(key) {
+                KeyRoute::Unavailable => {
+                    if ctx.quorum_lost() {
+                        AppOutcome::Respond(AppResponse::json(
+                            "503 Service Unavailable",
+                            b"{\"error\":\"quorum_lost\"}".to_vec(),
+                        ))
+                    } else {
+                        AppOutcome::Respond(AppResponse::service_unavailable(
+                            "topology unavailable",
+                        ))
+                    }
+                }
+                KeyRoute::Hydrating { tablet_id } => {
+                    #[derive(Serialize)]
+                    struct HydratingBody {
+                        error: &'static str,
+                        tablet: u32,
+                    }
+                    let body = serde_json::to_vec(&HydratingBody {
+                        error: "hydrating",
+                        tablet: tablet_id,
+                    })
+                    .unwrap_or_else(|_| b"{\"error\":\"hydrating\"}".to_vec());
+                    AppOutcome::Respond(AppResponse::json("503 Service Unavailable", body))
+                }
+                KeyRoute::OtherCore {
+                    target_core,
+                    tablet_id,
+                } => AppOutcome::ForwardLocalCore {
+                    target_core,
+                    tablet_id,
+                },
+                KeyRoute::Remote {
+                    tablet_id,
+                    epoch,
+                    owner_node,
+                    owner_http_addr,
+                } => ctx.forward_or_conflict(
+                    req,
+                    tablet_id,
+                    epoch,
+                    owner_node,
+                    owner_http_addr,
+                ),
+                KeyRoute::Local(mut part) => {
+                    let tid = part.tablet_id();
+                    let epoch = part.epoch();
+                    let mut next_val = match part.state().and_then(|kv| kv.get(key)) {
+                        Some(prev) if !prev.is_empty() => {
+                            let mut v = Vec::with_capacity(prev.len() + 1 + req.body.len());
+                            v.extend_from_slice(prev);
+                            v.push(b',');
+                            v.extend_from_slice(req.body);
+                            v
+                        }
+                        _ => req.body.to_vec(),
+                    };
+                    let count = next_val.iter().filter(|&&b| b == b',').count() + 1;
+                    let mut wal_payload = Vec::with_capacity(key.len() + 1 + next_val.len());
+                    wal_payload.extend_from_slice(key.as_bytes());
+                    wal_payload.push(b'=');
+                    wal_payload.extend_from_slice(&next_val);
+                    let (lsn, ()) = part.mutate(Some(wal_payload), |kv| {
+                        kv.put(String::from(key), core::mem::take(&mut next_val));
+                    });
+                    #[derive(Serialize)]
+                    struct AppendResp {
+                        ok: bool,
+                        count: usize,
+                        node: u32,
+                        tablet: u32,
+                        epoch: u64,
+                        lsn: u64,
+                    }
+                    let body = serde_json::to_vec(&AppendResp {
+                        ok: true,
+                        count,
+                        node: node_id,
+                        tablet: tid,
+                        epoch,
+                        lsn,
+                    })
+                    .unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
+                    AppOutcome::Respond(AppResponse::ok_json(body))
+                }
+            };
         }
 
         if let Some(key) = req.path.strip_prefix("/kv/") {
@@ -1002,6 +1121,38 @@ impl PartitionedApp for KvApp {
                             }
                         },
                         "PUT" | "POST" => {
+                            if let Some(expected_param) = query_param(req.raw_path, "cas") {
+                                let expected: Option<&[u8]> = if expected_param == "__absent__" {
+                                    None
+                                } else {
+                                    Some(expected_param.as_bytes())
+                                };
+                                let current = part.state().and_then(|kv| kv.get(key));
+                                if current != expected {
+                                    #[derive(Serialize)]
+                                    struct CasMismatchResp {
+                                        ok: bool,
+                                        error: &'static str,
+                                        node: u32,
+                                        tablet: u32,
+                                        epoch: u64,
+                                    }
+                                    let body = serde_json::to_vec(&CasMismatchResp {
+                                        ok: false,
+                                        error: "cas_mismatch",
+                                        node: node_id,
+                                        tablet: tid,
+                                        epoch,
+                                    })
+                                    .unwrap_or_else(|_| {
+                                        b"{\"ok\":false,\"error\":\"cas_mismatch\"}".to_vec()
+                                    });
+                                    return AppOutcome::Respond(AppResponse::json(
+                                        "412 Precondition Failed",
+                                        body,
+                                    ));
+                                }
+                            }
                             let mut wal_payload = Vec::with_capacity(key.len() + 1 + req.body.len());
                             wal_payload.extend_from_slice(key.as_bytes());
                             wal_payload.push(b'=');

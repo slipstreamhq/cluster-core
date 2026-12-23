@@ -56,6 +56,10 @@ pub struct ShardTopologySnapshot {
     pub is_leader: bool,
     /// `true` if `RaftCp` quorum contact has expired and local writes/reads must fail closed.
     pub quorum_lost: bool,
+    /// Optional local monotonic deadline (ns) after which this node's `RaftCp`
+    /// quorum lease self-expires even if Core 0 is stalled/paused (`None` for
+    /// single-voter `RaftCp`, `GossipAp`, and `StaticStandalone`).
+    pub lease_expires_at_ns: Option<u64>,
     /// Exact committed `tablet-topology` virtual-tablet routing table.
     pub table: TabletTable<NodeId>,
     /// Virtual tablets currently in Phase 1 migration drain (writes fenced).
@@ -69,6 +73,20 @@ pub struct ShardTopologySnapshot {
 }
 
 impl ShardTopologySnapshot {
+    /// Returns `true` if quorum is lost statically OR the local monotonic
+    /// quorum lease deadline published by Core 0 has elapsed at `now_ns`.
+    #[inline]
+    #[must_use]
+    pub const fn is_quorum_lost(&self, now_ns: u64) -> bool {
+        if self.quorum_lost {
+            return true;
+        }
+        match self.lease_expires_at_ns {
+            Some(exp) => now_ns > exp,
+            None => false,
+        }
+    }
+
     /// Resolves `node_id`'s private HTTP `ip:app_port` socket address if known.
     #[inline]
     #[must_use]

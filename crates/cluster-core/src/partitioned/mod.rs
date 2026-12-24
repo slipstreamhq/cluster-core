@@ -20,7 +20,7 @@ pub use self::host_wal::LocalWalStore;
 pub use self::{
     app::{
         AppContext, AppOutcome, AppRequest, AppResponse, KeyRoute, KvApp, MetalApp,
-        PartitionHandle, PartitionedApp, http_status_line,
+        PartitionHandle, PartitionedApp, encode_forwarded_request_head, http_status_line,
     },
     engine::{AppHttpResponse, ClusterAction, ClusterEngine},
     linearizability::{

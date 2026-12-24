@@ -80,6 +80,42 @@ impl<'a> AppRequest<'a> {
             no_forward,
         }
     }
+
+    /// Constructs an [`AppRequest`] from parsed HTTP/1.1 head parts, extracting
+    /// `x-glommio-forwarded` and `x-glommio-no-forward` headers as well as the
+    /// `?no_forward=1` query flag.
+    #[must_use]
+    pub fn from_http_parts(
+        method: &'a str,
+        path: &'a str,
+        raw_path: &'a str,
+        headers_raw: &str,
+        body: &'a [u8],
+    ) -> Self {
+        let mut req = Self::new(method, path, raw_path, body);
+        if http1_core::has_header_truthy(headers_raw, "x-glommio-forwarded") {
+            req.forwarded = true;
+        }
+        if http1_core::has_header_truthy(headers_raw, "x-glommio-no-forward") {
+            req.no_forward = true;
+        }
+        req
+    }
+}
+
+/// Encodes an HTTP/1.1 forwarded peer request head with `x-glommio-forwarded: 1`.
+pub fn encode_forwarded_request_head(
+    scheme: &str,
+    owner_addr: SocketAddr,
+    method: &str,
+    raw_path: &str,
+    body_len: usize,
+) -> Result<Vec<u8>, String> {
+    let url = alloc::format!("{scheme}://{owner_addr}{raw_path}");
+    let parsed = http1_core::ParsedUrl::parse(&url).map_err(|e| alloc::format!("{e}"))?;
+    let headers = alloc::vec![(String::from("x-glommio-forwarded"), String::from("1"))];
+    http1_core::encode_request_head(method, &parsed, &headers, body_len)
+        .map_err(|e| alloc::format!("{e}"))
 }
 
 /// Outcome of handling one HTTP request inside [`PartitionedApp::handle_http`].

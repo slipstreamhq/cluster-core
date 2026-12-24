@@ -33,17 +33,16 @@ use std::{
 };
 
 use cluster_core::{
-    AppOutcome, AppRequest, AppResponse, ClusterAction, ClusterBootConfig, ClusterEngine,
-    ControlChannel, InboundControl, LocalWalStore, MembershipManifestEntry, NodeRuntimeInfo,
-    PartitionedApp, PeerCapabilities, SeedPeer, SharedPolicyHook, TransportCapabilities,
-    decode_bootstrap_record, decode_membership_entry, encode_bootstrap_record,
-    encode_membership_entry, filter_live_seed_peers, http_status_line, membership_object_key,
-    select_bootstrap_voters,
+    AppOutcome, AppRequest, AppResponse, BootstrapStepOutcome, ClusterAction, ClusterBootConfig,
+    ClusterEngine, ControlChannel, DiscoveryObject, DiscoveryObjectStore, DiscoveryStoreError,
+    InboundControl, LocalWalStore, NodeRuntimeInfo, PartitionedApp, PeerCapabilities,
+    S3DiscoveryConfig, S3DiscoveryOrchestrator, SeedPeer, SharedPolicyHook, TransportCapabilities,
+    encode_forwarded_request_head, http_status_line, hydrate_latest_snapshot,
 };
 use glommio_cluster_inspect::{AdminConfig, AdminMode, NvmeInspect};
 use http1_core::{
-    Http1ResponseDecoder, ParsedUrl, encode_request_head, encode_response, find_header_end,
-    has_header_truthy, parse_content_length, parse_request_head,
+    Http1ResponseDecoder, encode_response, find_header_end, parse_content_length,
+    parse_request_head,
 };
 use s3_core::{ObjectStore, ObjectStoreError, PutCondition, S3Client, S3CoreConfig};
 use s3_tokio::{TokioS3Clock, TokioS3HttpClient, s3_client_tokio};
@@ -283,21 +282,58 @@ enum CoordinatorEvent {
     DiscoveredSeeds(Vec<SeedPeer>),
 }
 
-#[derive(Clone)]
-struct S3DiscoveryConfig {
-    cluster_name: String,
-    custom_prefix: Option<String>,
-    node_id: u32,
-    node_epoch: u64,
-    az: String,
-    control_addr: SocketAddr,
-    app_addr: SocketAddr,
-    ttl_secs: u64,
-    bootstrap_expect: usize,
-    poll_interval: Duration,
+type BootstrapDiscoveryResult = Result<(Vec<u32>, Vec<SeedPeer>), String>;
+
+struct S3StoreAdapter<'a, S>(&'a S);
+
+impl<S: ObjectStore> DiscoveryObjectStore for S3StoreAdapter<'_, S> {
+    async fn put_overwrite(&self, key: &str, bytes: Vec<u8>) -> Result<(), DiscoveryStoreError> {
+        self.0
+            .put(key, bytes, PutCondition::Overwrite)
+            .await
+            .map(|_| ())
+            .map_err(map_store_err)
+    }
+
+    async fn put_if_not_exists(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), DiscoveryStoreError> {
+        self.0
+            .put(key, bytes, PutCondition::IfNotExists)
+            .await
+            .map(|_| ())
+            .map_err(map_store_err)
+    }
+
+    async fn get_object(&self, key: &str) -> Result<DiscoveryObject, DiscoveryStoreError> {
+        let got = self.0.get(key).await.map_err(map_store_err)?;
+        Ok(DiscoveryObject {
+            etag: got.etag,
+            bytes: got.bytes,
+        })
+    }
+
+    async fn list_keys(&self, prefix: &str) -> Result<Vec<String>, DiscoveryStoreError> {
+        let objs = self.0.list_prefix(prefix).await.map_err(map_store_err)?;
+        Ok(objs.into_iter().map(|o| o.key).collect())
+    }
+
+    async fn delete_object(&self, key: &str) -> Result<(), DiscoveryStoreError> {
+        self.0.delete(key).await.map_err(map_store_err)
+    }
 }
 
-type BootstrapDiscoveryResult = Result<(Vec<u32>, Vec<SeedPeer>), String>;
+fn map_store_err(err: ObjectStoreError) -> DiscoveryStoreError {
+    match &err {
+        ObjectStoreError::NotFound(m) => DiscoveryStoreError::NotFound(m.clone()),
+        ObjectStoreError::PreconditionFailed { .. } => {
+            DiscoveryStoreError::PreconditionFailed(err.to_string())
+        }
+        _ => DiscoveryStoreError::Other(err.to_string()),
+    }
+}
 
 enum S3Job {
     Put {
@@ -404,18 +440,14 @@ where
     let transport = Arc::new(transport);
 
     // Optional S3 worker backed by `s3-tokio` (also drives dynamic S3 membership discovery).
-    let discovery_cfg = cfg.boot.s3_discovery_enabled().then(|| S3DiscoveryConfig {
-        cluster_name: cfg.boot.cluster_name.clone(),
-        custom_prefix: cfg.boot.discovery_s3_prefix.clone(),
-        node_id: resolved_node_id,
+    let discovery_cfg = S3DiscoveryConfig::from_boot_config(
+        &cfg.boot,
+        resolved_node_id,
         node_epoch,
-        az: cfg.boot.az.clone(),
-        control_addr: swim_addr,
+        swim_addr,
         app_addr,
-        ttl_secs: cfg.boot.discovery_ttl.as_secs().max(1),
-        bootstrap_expect: cfg.boot.bootstrap_expect.max(1) as usize,
-        poll_interval: cfg.discovery_poll_interval.max(Duration::from_millis(50)),
-    });
+        cfg.discovery_poll_interval,
+    );
 
     let s3_tx = if cfg.boot.s3_enabled() {
         let s3_cfg = S3CoreConfig::new(
@@ -469,19 +501,11 @@ where
             .await
             .map_err(|_| io::Error::other("s3 discovery worker terminated during bootstrap"))?
             .map_err(io::Error::other)?;
-        if cfg.boot.initial_voters.is_empty() {
-            cfg.boot.initial_voters = voters;
-        }
-        for seed in discovered_seeds {
-            if !cfg
-                .boot
-                .seeds
-                .iter()
-                .any(|s| s.node_id == seed.node_id && s.swim_addr == seed.swim_addr)
-            {
-                cfg.boot.seeds.push(seed);
-            }
-        }
+        S3DiscoveryOrchestrator::merge_bootstrap_into_config(
+            &mut cfg.boot,
+            voters,
+            discovered_seeds,
+        );
     }
 
     let mut engine = ClusterEngine::<A::Partition>::with_capabilities_and_hook(
@@ -806,114 +830,32 @@ async fn execute_actions(
     }
 }
 
-async fn s3_publish_self_manifest(
-    client: &S3Client<TokioS3HttpClient, TokioS3Clock>,
-    disc: &S3DiscoveryConfig,
-) {
-    let key = membership_object_key(
-        &disc.cluster_name,
-        disc.custom_prefix.as_deref(),
-        disc.node_id,
-    );
-    let entry = MembershipManifestEntry {
-        node_id: disc.node_id,
-        node_epoch: disc.node_epoch,
-        az: disc.az.clone(),
-        control_addr: disc.control_addr,
-        app_addr: disc.app_addr,
-        updated_unix_secs: unix_now_secs(),
-    };
-    let _ = client
-        .put(&key, encode_membership_entry(&entry), PutCondition::Overwrite)
-        .await;
-}
-
-async fn s3_read_peer_manifests(
-    client: &S3Client<TokioS3HttpClient, TokioS3Clock>,
-    disc: &S3DiscoveryConfig,
-) -> Vec<MembershipManifestEntry> {
-    let prefix = cluster_core::membership_prefix(&disc.cluster_name, disc.custom_prefix.as_deref());
-    let Ok(objs) = client.list_prefix(&prefix).await else {
-        return Vec::new();
-    };
-    let mut entries = Vec::with_capacity(objs.len());
-    for obj in objs {
-        if let Ok(got) = client.get(&obj.key).await
-            && let Some(entry) = decode_membership_entry(&got.bytes)
-        {
-            entries.push(entry);
-        }
-    }
-    entries
-}
-
 async fn s3_run_bootstrap_discovery(
     client: &S3Client<TokioS3HttpClient, TokioS3Clock>,
-    disc: &S3DiscoveryConfig,
+    orch: &S3DiscoveryOrchestrator,
     timeout: Duration,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(Vec<u32>, Vec<SeedPeer>), String> {
-    let lock_key =
-        cluster_core::bootstrap_lock_key(&disc.cluster_name, disc.custom_prefix.as_deref());
+    let store = S3StoreAdapter(client);
     let deadline = Instant::now() + timeout;
     loop {
         if *shutdown.borrow() {
             return Err(String::from("shutdown during S3 bootstrap discovery"));
         }
-        s3_publish_self_manifest(client, disc).await;
-        let now_secs = unix_now_secs();
-        let entries = s3_read_peer_manifests(client, disc).await;
-        let mut live_seeds =
-            filter_live_seed_peers(&entries, disc.node_id, now_secs, disc.ttl_secs);
-
-        match client.get(&lock_key).await {
-            Ok(got) => {
-                if let Some((voters, boot_addr)) = decode_bootstrap_record(&got.bytes) {
-                    if boot_addr != disc.control_addr
-                        && !live_seeds.iter().any(|s| s.swim_addr == boot_addr)
-                    {
-                        let boot_id = voters.first().copied().unwrap_or(0);
-                        live_seeds.push(SeedPeer {
-                            node_id: boot_id,
-                            swim_addr: boot_addr,
-                        });
-                    }
-                    return Ok((voters, live_seeds));
-                }
-            }
-            Err(ObjectStoreError::NotFound(_)) => {
-                if let Some(voters) = select_bootstrap_voters(
-                    &entries,
-                    disc.node_id,
-                    disc.bootstrap_expect,
-                    now_secs,
-                    disc.ttl_secs,
-                ) {
-                    let payload = encode_bootstrap_record(&voters, disc.control_addr);
-                    match client
-                        .put(&lock_key, payload, PutCondition::IfNotExists)
-                        .await
-                    {
-                        Ok(_) => return Ok((voters, live_seeds)),
-                        Err(ObjectStoreError::PreconditionFailed { .. }) => {
-                            // Another node won the atomic CAS race; read their lock next pass.
-                            continue;
-                        }
-                        Err(_) => {}
-                    }
-                }
-            }
-            Err(_) => {}
+        match orch.bootstrap_step(&store, unix_now_secs()).await {
+            BootstrapStepOutcome::JoinedExisting { voters, seeds }
+            | BootstrapStepOutcome::WonLock { voters, seeds } => return Ok((voters, seeds)),
+            BootstrapStepOutcome::RetryImmediate => continue,
+            BootstrapStepOutcome::Pending { .. } => {}
         }
-
         if Instant::now() >= deadline {
             return Err(format!(
                 "timed out after {}ms waiting for S3 bootstrap_expect={} peers",
                 timeout.as_millis(),
-                disc.bootstrap_expect
+                orch.config().bootstrap_expect
             ));
         }
-        let step = disc.poll_interval.min(Duration::from_millis(150));
+        let step = orch.config().poll_interval.min(Duration::from_millis(150));
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
@@ -932,12 +874,13 @@ async fn s3_worker_loop(
     mut shutdown: watch::Receiver<bool>,
     discovery: Option<S3DiscoveryConfig>,
 ) {
-    let poll_every = discovery
+    let orch = discovery.map(S3DiscoveryOrchestrator::new);
+    let poll_every = orch
         .as_ref()
-        .map_or(Duration::from_secs(3600), |d| d.poll_interval);
+        .map_or(Duration::from_secs(3600), |o| o.config().poll_interval);
     let mut disc_ticker = time::interval(poll_every);
     disc_ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-    let mut bootstrap_done = discovery.is_none();
+    let mut bootstrap_done = orch.is_none();
 
     loop {
         tokio::select! {
@@ -946,16 +889,9 @@ async fn s3_worker_loop(
                     break;
                 }
             }
-            _ = disc_ticker.tick(), if discovery.is_some() && bootstrap_done => {
-                if let Some(ref disc) = discovery {
-                    s3_publish_self_manifest(&client, disc).await;
-                    let entries = s3_read_peer_manifests(&client, disc).await;
-                    let seeds = filter_live_seed_peers(
-                        &entries,
-                        disc.node_id,
-                        unix_now_secs(),
-                        disc.ttl_secs,
-                    );
+            _ = disc_ticker.tick(), if orch.is_some() && bootstrap_done => {
+                if let Some(ref o) = orch {
+                    let seeds = o.refresh_seeds(&S3StoreAdapter(&client), unix_now_secs()).await;
                     if !seeds.is_empty() && ev_tx.send(CoordinatorEvent::DiscoveredSeeds(seeds)).is_err() {
                         break;
                     }
@@ -968,8 +904,8 @@ async fn s3_worker_loop(
                 let started = Instant::now();
                 match job {
                     S3Job::BootstrapDiscovery { timeout, reply } => {
-                        let res = if let Some(ref disc) = discovery {
-                            s3_run_bootstrap_discovery(&client, disc, timeout, &mut shutdown).await
+                        let res = if let Some(ref o) = orch {
+                            s3_run_bootstrap_discovery(&client, o, timeout, &mut shutdown).await
                         } else {
                             Err(String::from("S3 discovery not configured"))
                         };
@@ -1012,7 +948,7 @@ async fn s3_worker_loop(
                         }
                     }
                     S3Job::Hydrate { tablet_id, prefix } => {
-                        let res = hydrate_latest(&client, &prefix).await;
+                        let res = hydrate_latest_snapshot(&S3StoreAdapter(&client), &prefix).await;
                         let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                         let ev = match res {
                             Ok(Some((key, etag, data))) => CoordinatorEvent::S3HydrateDone {
@@ -1040,7 +976,7 @@ async fn s3_worker_loop(
                                 snapshot_bytes: None,
                                 latency_ms,
                                 ok: false,
-                                error: Some(err),
+                                error: Some(err.to_string()),
                             },
                         };
                         if ev_tx.send(ev).is_err() {
@@ -1053,26 +989,9 @@ async fn s3_worker_loop(
     }
 
     // Best-effort clean deregistration from S3 discovery on graceful shutdown.
-    if let Some(ref disc) = discovery {
-        let key = membership_object_key(
-            &disc.cluster_name,
-            disc.custom_prefix.as_deref(),
-            disc.node_id,
-        );
-        let _ = client.delete(&key).await;
+    if let Some(ref o) = orch {
+        o.deregister_self(&S3StoreAdapter(&client)).await;
     }
-}
-
-async fn hydrate_latest(
-    client: &S3Client<TokioS3HttpClient, TokioS3Clock>,
-    prefix: &str,
-) -> Result<Option<(String, String, Vec<u8>)>, String> {
-    let objs = client.list_prefix(prefix).await.map_err(|e| e.to_string())?;
-    let Some(latest) = objs.into_iter().max_by(|a, b| a.key.cmp(&b.key)) else {
-        return Ok(None);
-    };
-    let out = client.get(&latest.key).await.map_err(|e| e.to_string())?;
-    Ok(Some((latest.key, out.etag, out.bytes)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1212,12 +1131,10 @@ async fn handle_http_conn<S: AsyncRead + AsyncWrite + Unpin>(
     let method = head.method.to_owned();
     let path = head.path.to_owned();
     let raw_path = head.raw_path.to_owned();
-    let forwarded = has_header_truthy(head.headers_raw, "x-glommio-forwarded");
-    let no_forward = has_header_truthy(head.headers_raw, "x-glommio-no-forward")
-        || raw_path.split_once('?').is_some_and(|(_, qs)| {
-            qs.split('&')
-                .any(|p| p == "no_forward=1" || p == "no_forward=true")
-        });
+    let parsed_flags =
+        AppRequest::from_http_parts(&method, &path, &raw_path, head.headers_raw, &[]);
+    let forwarded = parsed_flags.forwarded;
+    let no_forward = parsed_flags.no_forward;
 
     let mut body = buf.split_off(hdr_end + 4);
     while body.len() < content_len {
@@ -1342,11 +1259,7 @@ async fn forward_http_request(
     let scheme = if fwd_tls.is_some() { "https" } else { "http" };
     #[cfg(not(feature = "tls"))]
     let scheme = "http";
-    let url = format!("{scheme}://{owner_addr}{raw_path}");
-    let parsed = ParsedUrl::parse(&url).map_err(|e| format!("{e}"))?;
-    let headers = vec![(String::from("x-glommio-forwarded"), String::from("1"))];
-    let head = encode_request_head(method, &parsed, &headers, body.len())
-        .map_err(|e| format!("{e}"))?;
+    let head = encode_forwarded_request_head(scheme, owner_addr, method, raw_path, body.len())?;
 
     let tcp = time::timeout(timeout, TcpStream::connect(owner_addr))
         .await

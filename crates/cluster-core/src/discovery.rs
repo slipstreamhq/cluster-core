@@ -1200,3 +1200,357 @@ pub fn parse_seed_peer(tok: &str, default_port: u16) -> Option<SeedPeer> {
         swim_addr: SocketAddr::new(ip, port),
     })
 }
+
+/// Minimal object-store error surface required by [`S3DiscoveryOrchestrator`]
+/// and [`hydrate_latest_snapshot`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiscoveryStoreError {
+    /// Object key does not exist (`404 Not Found`).
+    NotFound(String),
+    /// Conditional `If-None-Match: *` put lost a CAS race (`412 Precondition Failed`).
+    PreconditionFailed(String),
+    /// Any other transport, authentication, or backend error.
+    Other(String),
+}
+
+impl fmt::Display for DiscoveryStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(msg) => write!(f, "not found: {msg}"),
+            Self::PreconditionFailed(msg) => write!(f, "precondition failed: {msg}"),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl core::error::Error for DiscoveryStoreError {}
+
+/// Object payload returned by [`DiscoveryObjectStore::get_object`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveryObject {
+    /// Object ETag (empty if omitted by backend).
+    pub etag: String,
+    /// Raw object bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// Minimal `#![no_std]` async object-store seam consumed by
+/// [`S3DiscoveryOrchestrator`] and [`hydrate_latest_snapshot`].
+///
+/// Keeps `cluster-core` free of any `s3-core` dependency cycle while allowing
+/// Tokio (`cluster-tokio`), Linux `io_uring` (`cluster-glommio`), bare-metal
+/// UEFI (`glommio-metal-node`), and in-memory test stores to execute the exact
+/// same S3 bootstrap CAS lock, peer manifest refresh, and snapshot hydration
+/// logic.
+pub trait DiscoveryObjectStore {
+    /// Writes or overwrites `key` unconditionally.
+    fn put_overwrite(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<(), DiscoveryStoreError>>;
+
+    /// Atomically creates `key` only if it does not yet exist (`If-None-Match: *`).
+    fn put_if_not_exists(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<(), DiscoveryStoreError>>;
+
+    /// Fetches `key`'s raw bytes and ETag.
+    fn get_object(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = Result<DiscoveryObject, DiscoveryStoreError>>;
+
+    /// Lists all object keys starting with `prefix`.
+    fn list_keys(
+        &self,
+        prefix: &str,
+    ) -> impl Future<Output = Result<Vec<String>, DiscoveryStoreError>>;
+
+    /// Deletes `key` (best-effort deregistration on graceful shutdown).
+    fn delete_object(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = Result<(), DiscoveryStoreError>>;
+}
+
+/// Runtime-agnostic configuration for [`S3DiscoveryOrchestrator`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3DiscoveryConfig {
+    /// Logical cluster name.
+    pub cluster_name: String,
+    /// Optional custom S3 prefix override.
+    pub custom_prefix: Option<String>,
+    /// Local node ID.
+    pub node_id: u32,
+    /// Local monotonic node boot epoch.
+    pub node_epoch: u64,
+    /// Availability zone / rack label.
+    pub az: String,
+    /// Bound primary control socket address (SWIM UDP or 1-port Mux/QUIC).
+    pub control_addr: SocketAddr,
+    /// Bound application HTTP/HTTPS socket address.
+    pub app_addr: SocketAddr,
+    /// Freshness TTL in seconds for peer manifests (`>= 1`).
+    pub ttl_secs: u64,
+    /// Minimum distinct live nodes required to claim `bootstrap.lock` (`>= 1`).
+    pub bootstrap_expect: usize,
+    /// Periodic discovery heartbeat & poll interval.
+    pub poll_interval: Duration,
+}
+
+impl S3DiscoveryConfig {
+    /// Builds an [`S3DiscoveryConfig`] from [`ClusterBootConfig`] when dynamic
+    /// S3 membership discovery is enabled.
+    #[must_use]
+    pub fn from_boot_config(
+        boot: &ClusterBootConfig,
+        node_id: u32,
+        node_epoch: u64,
+        control_addr: SocketAddr,
+        app_addr: SocketAddr,
+        poll_interval: Duration,
+    ) -> Option<Self> {
+        boot.s3_discovery_enabled().then(|| Self {
+            cluster_name: boot.cluster_name.clone(),
+            custom_prefix: boot.discovery_s3_prefix.clone(),
+            node_id,
+            node_epoch,
+            az: boot.az.clone(),
+            control_addr,
+            app_addr,
+            ttl_secs: boot.discovery_ttl.as_secs().max(1),
+            bootstrap_expect: boot.bootstrap_expect.max(1) as usize,
+            poll_interval: poll_interval.max(Duration::from_millis(50)),
+        })
+    }
+
+    /// Object key storing this node's own membership manifest.
+    #[must_use]
+    pub fn self_key(&self) -> String {
+        membership_object_key(&self.cluster_name, self.custom_prefix.as_deref(), self.node_id)
+    }
+
+    /// Prefix listing all cluster membership manifest objects.
+    #[must_use]
+    pub fn prefix(&self) -> String {
+        membership_prefix(&self.cluster_name, self.custom_prefix.as_deref())
+    }
+
+    /// Object key storing the atomic `If-None-Match: *` `bootstrap.lock` record.
+    #[must_use]
+    pub fn lock_key(&self) -> String {
+        bootstrap_lock_key(&self.cluster_name, self.custom_prefix.as_deref())
+    }
+
+    /// Constructs this node's [`MembershipManifestEntry`] stamped at `now_unix_secs`.
+    #[must_use]
+    pub fn manifest_entry(&self, now_unix_secs: u64) -> MembershipManifestEntry {
+        MembershipManifestEntry {
+            node_id: self.node_id,
+            node_epoch: self.node_epoch,
+            az: self.az.clone(),
+            control_addr: self.control_addr,
+            app_addr: self.app_addr,
+            updated_unix_secs: now_unix_secs,
+        }
+    }
+}
+
+/// Outcome of a single [`S3DiscoveryOrchestrator::bootstrap_step`] probe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BootstrapStepOutcome {
+    /// Joined an existing cluster recorded in `bootstrap.lock`.
+    JoinedExisting {
+        /// Initial Raft voter IDs from `bootstrap.lock`.
+        voters: Vec<u32>,
+        /// Live non-self peer seeds (including the bootstrapper address when distinct).
+        seeds: Vec<SeedPeer>,
+    },
+    /// Won the atomic `If-None-Match: *` `bootstrap.lock` creation race.
+    WonLock {
+        /// Deterministically elected initial Raft voter IDs.
+        voters: Vec<u32>,
+        /// Live non-self peer seeds observed when claiming the lock.
+        seeds: Vec<SeedPeer>,
+    },
+    /// Lost a concurrent `If-None-Match: *` race (`412`); retry immediately to read the winner's lock.
+    RetryImmediate,
+    /// Not enough live peers yet (or transient store error); sleep and poll again.
+    Pending {
+        /// Live non-self peers discovered so far.
+        live_seeds: Vec<SeedPeer>,
+    },
+}
+
+/// Shared `#![no_std]` S3 membership manifest publisher, atomic `bootstrap.lock`
+/// coordinator, and periodic seed refresher across all runtimes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3DiscoveryOrchestrator {
+    cfg: S3DiscoveryConfig,
+}
+
+impl S3DiscoveryOrchestrator {
+    /// Wraps an [`S3DiscoveryConfig`] in an orchestrator.
+    #[must_use]
+    pub const fn new(cfg: S3DiscoveryConfig) -> Self {
+        Self { cfg }
+    }
+
+    /// Returns the underlying [`S3DiscoveryConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn config(&self) -> &S3DiscoveryConfig {
+        &self.cfg
+    }
+
+    /// Publishes or refreshes this node's own membership manifest object.
+    pub async fn publish_self<S: DiscoveryObjectStore>(
+        &self,
+        store: &S,
+        now_unix_secs: u64,
+    ) -> Result<(), DiscoveryStoreError> {
+        let key = self.cfg.self_key();
+        let bytes = encode_membership_entry(&self.cfg.manifest_entry(now_unix_secs));
+        store.put_overwrite(&key, bytes).await
+    }
+
+    /// Reads and decodes all valid [`MembershipManifestEntry`] objects under the discovery prefix.
+    pub async fn read_manifests<S: DiscoveryObjectStore>(
+        &self,
+        store: &S,
+    ) -> Vec<MembershipManifestEntry> {
+        let prefix = self.cfg.prefix();
+        let Ok(keys) = store.list_keys(&prefix).await else {
+            return Vec::new();
+        };
+        let mut entries = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Ok(obj) = store.get_object(&key).await
+                && let Some(entry) = decode_membership_entry(&obj.bytes)
+            {
+                entries.push(entry);
+            }
+        }
+        entries
+    }
+
+    /// Publishes this node's heartbeat manifest, scans all peer manifests, and
+    /// returns fresh, non-self [`SeedPeer`]s.
+    pub async fn refresh_seeds<S: DiscoveryObjectStore>(
+        &self,
+        store: &S,
+        now_unix_secs: u64,
+    ) -> Vec<SeedPeer> {
+        let _ = self.publish_self(store, now_unix_secs).await;
+        let entries = self.read_manifests(store).await;
+        filter_live_seed_peers(&entries, self.cfg.node_id, now_unix_secs, self.cfg.ttl_secs)
+    }
+
+    /// Best-effort deletion of this node's own manifest object on graceful shutdown.
+    pub async fn deregister_self<S: DiscoveryObjectStore>(&self, store: &S) {
+        let key = self.cfg.self_key();
+        let _ = store.delete_object(&key).await;
+    }
+
+    /// Executes one atomic S3 bootstrap discovery step (publish self, scan peers,
+    /// inspect or atomically create `bootstrap.lock`).
+    pub async fn bootstrap_step<S: DiscoveryObjectStore>(
+        &self,
+        store: &S,
+        now_unix_secs: u64,
+    ) -> BootstrapStepOutcome {
+        let _ = self.publish_self(store, now_unix_secs).await;
+        let entries = self.read_manifests(store).await;
+        let mut live_seeds =
+            filter_live_seed_peers(&entries, self.cfg.node_id, now_unix_secs, self.cfg.ttl_secs);
+        let lock_key = self.cfg.lock_key();
+
+        match store.get_object(&lock_key).await {
+            Ok(obj) => {
+                if let Some((voters, boot_addr)) = decode_bootstrap_record(&obj.bytes) {
+                    if boot_addr != self.cfg.control_addr
+                        && !live_seeds.iter().any(|s| s.swim_addr == boot_addr)
+                    {
+                        live_seeds.push(SeedPeer {
+                            node_id: voters.first().copied().unwrap_or(0),
+                            swim_addr: boot_addr,
+                        });
+                    }
+                    return BootstrapStepOutcome::JoinedExisting {
+                        voters,
+                        seeds: live_seeds,
+                    };
+                }
+            }
+            Err(DiscoveryStoreError::NotFound(_)) => {
+                if let Some(voters) = select_bootstrap_voters(
+                    &entries,
+                    self.cfg.node_id,
+                    self.cfg.bootstrap_expect,
+                    now_unix_secs,
+                    self.cfg.ttl_secs,
+                ) {
+                    let payload = encode_bootstrap_record(&voters, self.cfg.control_addr);
+                    match store.put_if_not_exists(&lock_key, payload).await {
+                        Ok(()) => {
+                            return BootstrapStepOutcome::WonLock {
+                                voters,
+                                seeds: live_seeds,
+                            };
+                        }
+                        Err(DiscoveryStoreError::PreconditionFailed(_)) => {
+                            return BootstrapStepOutcome::RetryImmediate;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+
+        BootstrapStepOutcome::Pending { live_seeds }
+    }
+
+    /// Merges discovered `voters` (only when `cfg.initial_voters` is empty) and
+    /// deduplicated `seeds` into `cfg`.
+    pub fn merge_bootstrap_into_config(
+        cfg: &mut ClusterBootConfig,
+        voters: Vec<u32>,
+        seeds: Vec<SeedPeer>,
+    ) {
+        if cfg.initial_voters.is_empty() {
+            cfg.initial_voters = voters;
+        }
+        Self::merge_seeds_into_config(cfg, seeds);
+    }
+
+    /// Appends deduplicated `seeds` into `cfg.seeds`.
+    pub fn merge_seeds_into_config(cfg: &mut ClusterBootConfig, seeds: Vec<SeedPeer>) {
+        for seed in seeds {
+            if !cfg
+                .seeds
+                .iter()
+                .any(|s| s.node_id == seed.node_id && s.swim_addr == seed.swim_addr)
+            {
+                cfg.seeds.push(seed);
+            }
+        }
+    }
+}
+
+/// Fetches the lexicographically newest tablet snapshot object under `prefix`,
+/// returning `Ok(Some((key, etag, bytes)))` or `Ok(None)` when no objects exist.
+pub async fn hydrate_latest_snapshot<S: DiscoveryObjectStore>(
+    store: &S,
+    prefix: &str,
+) -> Result<Option<(String, String, Vec<u8>)>, DiscoveryStoreError> {
+    let keys = store.list_keys(prefix).await?;
+    let Some(latest_key) = keys.into_iter().max() else {
+        return Ok(None);
+    };
+    let obj = store.get_object(&latest_key).await?;
+    Ok(Some((latest_key, obj.etag, obj.bytes)))
+}

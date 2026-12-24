@@ -26,7 +26,11 @@ pub mod handoff;
 pub mod partitioned;
 pub mod peer;
 pub mod policy;
+#[cfg(feature = "quic")]
+pub mod quic_mux;
 pub mod state_machine;
+#[cfg(feature = "tls")]
+pub mod tls_config;
 pub mod transport;
 pub mod wire;
 
@@ -34,13 +38,15 @@ pub use crate::{
     async_driver::{ControlPlaneDriver, DriverError, SharedTopologyHandle},
     control::{ClusterControlPlane, ControlAction, ControlError, NodeRuntimeInfo},
     discovery::{
-        BootTransportMode, ClusterBootConfig, DEFAULT_APP_PORT, DEFAULT_MEMBERSHIP_TTL,
-        DEFAULT_MUX_PORT, DEFAULT_NUM_TABLETS, DEFAULT_RAFT_PORT, DEFAULT_SEED_DISCOVERY_INTERVAL,
-        DEFAULT_SWIM_PORT, DiscoveryError, MAX_DISCOVERED_SEEDS, MAX_TLS_MATERIAL_BYTES,
-        MembershipManifestEntry, SeedDirectory, SeedDiscovery, SeedPeer, SharedSeedDiscovery,
-        StaticSeedDiscovery, TlsBootMaterial, bootstrap_lock_key, decode_base64_bounded,
-        decode_bootstrap_record, decode_membership_entry, encode_bootstrap_record,
-        encode_membership_entry, filter_live_seed_peers, membership_object_key, membership_prefix,
+        BootTransportMode, BootstrapStepOutcome, ClusterBootConfig, DEFAULT_APP_PORT,
+        DEFAULT_MEMBERSHIP_TTL, DEFAULT_MUX_PORT, DEFAULT_NUM_TABLETS, DEFAULT_RAFT_PORT,
+        DEFAULT_SEED_DISCOVERY_INTERVAL, DEFAULT_SWIM_PORT, DiscoveryError, DiscoveryObject,
+        DiscoveryObjectStore, DiscoveryStoreError, MAX_DISCOVERED_SEEDS, MAX_TLS_MATERIAL_BYTES,
+        MembershipManifestEntry, S3DiscoveryConfig, S3DiscoveryOrchestrator, SeedDirectory,
+        SeedDiscovery, SeedPeer, SharedSeedDiscovery, StaticSeedDiscovery, TlsBootMaterial,
+        bootstrap_lock_key, decode_base64_bounded, decode_bootstrap_record,
+        decode_membership_entry, encode_bootstrap_record, encode_membership_entry,
+        filter_live_seed_peers, hydrate_latest_snapshot, membership_object_key, membership_prefix,
         parse_seed_peer, resolve_advertise_addr, select_bootstrap_voters,
     },
     handoff::{
@@ -79,8 +85,12 @@ pub use crate::partitioned::{
     LinearizabilityError, LinearizabilityHistory, LocalShardEngine, MetalApp, PartitionHandle,
     PartitionState, PartitionedApp, RemoteShardTabletMeta, SetHistory, SetOp, SetOpKind,
     SetOutcome, ShardEffect, ShardTopologySnapshot, SimAppCluster, SimFaultConfig, TabletData,
-    TabletStore, http_status_line, parse_snapshot_key_epoch, tablet_snapshot_key,
-    tablet_snapshot_prefix,
+    TabletStore, encode_forwarded_request_head, http_status_line, parse_snapshot_key_epoch,
+    tablet_snapshot_key, tablet_snapshot_prefix,
 };
 #[cfg(all(feature = "std", feature = "partitioned"))]
 pub use crate::partitioned::LocalWalStore;
+#[cfg(feature = "quic")]
+pub use crate::quic_mux::{ClusterQuicConfig, QuicMuxEngine, default_quic_transport_config};
+#[cfg(feature = "tls")]
+pub use crate::tls_config::{ClusterTlsConfig, DEFAULT_CLUSTER_MUX_ALPN, parse_pem_certs};

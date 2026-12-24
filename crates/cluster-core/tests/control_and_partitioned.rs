@@ -874,3 +874,168 @@ discovery_ttl_ms=45000
         .iter()
         .any(|a| matches!(a, ControlAction::PolicyRejected { .. })));
 }
+
+#[test]
+fn s3_discovery_orchestrator_cas_race_refresh_and_hydrate_latest() {
+    use std::{collections::BTreeMap, sync::Mutex};
+
+    use cluster_core::{
+        BootstrapStepOutcome, DiscoveryObject, DiscoveryObjectStore, DiscoveryStoreError,
+        S3DiscoveryConfig, S3DiscoveryOrchestrator, hydrate_latest_snapshot,
+    };
+
+    #[derive(Default)]
+    struct MemStore {
+        objects: Mutex<BTreeMap<String, DiscoveryObject>>,
+    }
+
+    impl DiscoveryObjectStore for MemStore {
+        async fn put_overwrite(
+            &self,
+            key: &str,
+            bytes: Vec<u8>,
+        ) -> Result<(), DiscoveryStoreError> {
+            self.objects.lock().unwrap().insert(
+                key.to_owned(),
+                DiscoveryObject {
+                    etag: format!("\"etag-{}\"", bytes.len()),
+                    bytes,
+                },
+            );
+            Ok(())
+        }
+
+        async fn put_if_not_exists(
+            &self,
+            key: &str,
+            bytes: Vec<u8>,
+        ) -> Result<(), DiscoveryStoreError> {
+            let mut g = self.objects.lock().unwrap();
+            if g.contains_key(key) {
+                return Err(DiscoveryStoreError::PreconditionFailed(String::from(
+                    "already exists",
+                )));
+            }
+            g.insert(
+                key.to_owned(),
+                DiscoveryObject {
+                    etag: String::from("\"lock-1\""),
+                    bytes,
+                },
+            );
+            Ok(())
+        }
+
+        async fn get_object(&self, key: &str) -> Result<DiscoveryObject, DiscoveryStoreError> {
+            self.objects
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .ok_or_else(|| DiscoveryStoreError::NotFound(key.to_owned()))
+        }
+
+        async fn list_keys(&self, prefix: &str) -> Result<Vec<String>, DiscoveryStoreError> {
+            Ok(self
+                .objects
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|k| k.starts_with(prefix))
+                .cloned()
+                .collect())
+        }
+
+        async fn delete_object(&self, key: &str) -> Result<(), DiscoveryStoreError> {
+            self.objects.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    futures_lite::future::block_on(async {
+        let store = MemStore::default();
+        let mut boot1 = ClusterBootConfig {
+            cluster_name: String::from("orch-test"),
+            s3_endpoint: String::from("http://127.0.0.1:9000"),
+            s3_bucket: String::from("bucket"),
+            discovery_s3_prefix: Some(String::new()),
+            bootstrap_expect: 2,
+            ..Default::default()
+        };
+        let cfg1 = S3DiscoveryConfig::from_boot_config(
+            &boot1,
+            1,
+            10,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7948),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8081),
+            Duration::from_secs(1),
+        )
+        .expect("discovery enabled");
+        let cfg2 = S3DiscoveryConfig::from_boot_config(
+            &boot1,
+            2,
+            10,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7949),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8082),
+            Duration::from_secs(1),
+        )
+        .expect("discovery enabled");
+
+        let orch1 = S3DiscoveryOrchestrator::new(cfg1);
+        let orch2 = S3DiscoveryOrchestrator::new(cfg2);
+
+        // Node 1 alone: Pending until 2 peers present.
+        assert!(matches!(
+            orch1.bootstrap_step(&store, 1_000).await,
+            BootstrapStepOutcome::Pending { .. }
+        ));
+        // Node 2 joins -> wins lock with voters [1, 2].
+        let outcome2 = orch2.bootstrap_step(&store, 1_001).await;
+        match outcome2 {
+            BootstrapStepOutcome::WonLock { voters, seeds } => {
+                assert_eq!(voters, vec![1, 2]);
+                assert_eq!(seeds.len(), 1);
+                assert_eq!(seeds[0].node_id, 1);
+            }
+            other => panic!("expected WonLock, got {other:?}"),
+        }
+        // Node 1 next step joins existing lock.
+        let outcome1 = orch1.bootstrap_step(&store, 1_002).await;
+        match outcome1 {
+            BootstrapStepOutcome::JoinedExisting { voters, seeds } => {
+                assert_eq!(voters, vec![1, 2]);
+                S3DiscoveryOrchestrator::merge_bootstrap_into_config(&mut boot1, voters, seeds);
+            }
+            other => panic!("expected JoinedExisting, got {other:?}"),
+        }
+        assert_eq!(boot1.initial_voters, vec![1, 2]);
+        assert_eq!(boot1.seeds.len(), 1);
+
+        // Deregister node 2 -> node 1 refresh sees zero live peers.
+        orch2.deregister_self(&store).await;
+        assert!(orch1.refresh_seeds(&store, 1_005).await.is_empty());
+
+        // hydrate_latest_snapshot selects lexicographically newest key.
+        assert!(
+            hydrate_latest_snapshot(&store, "clusters/orch-test/tablets/0/")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store
+            .put_overwrite("clusters/orch-test/tablets/0/e00001.snap", b"old".to_vec())
+            .await
+            .unwrap();
+        store
+            .put_overwrite("clusters/orch-test/tablets/0/e00002.snap", b"new".to_vec())
+            .await
+            .unwrap();
+        let (k, etag, data) = hydrate_latest_snapshot(&store, "clusters/orch-test/tablets/0/")
+            .await
+            .unwrap()
+            .expect("latest snapshot");
+        assert_eq!(k, "clusters/orch-test/tablets/0/e00002.snap");
+        assert_eq!(etag, "\"etag-3\"");
+        assert_eq!(data, b"new");
+    });
+}

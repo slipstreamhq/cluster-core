@@ -13,19 +13,15 @@ categories             = ["asynchronous", "network-programming"]
 
 [features]
 default = ["tls", "quic"]
-tls     = ["dep:rustls", "dep:rustls-pki-types", "dep:tokio-rustls"]
-quic    = ["tls", "dep:bytes", "dep:quinn-proto"]
+tls     = ["cluster-core/tls", "dep:tokio-rustls"]
+quic    = ["tls", "cluster-core/quic"]
 
 [dependencies]
-bytes                   = { version = "1", optional = true }
 cluster-core            = { path = "../cluster-core", version = "0.1.0", features = ["std", "partitioned"] }
 glommio-cluster-inspect = { git = "https://github.com/slipstreamhq/cluster-inspect.git", rev = "57ba523" }
 http1-core              = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "1a699c6" }
-quinn-proto             = { version = "0.11", default-features = false, features = ["rustls-ring"], optional = true }
-rustls                  = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
-rustls-pki-types        = { version = "1.13", optional = true }
-s3-core                 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "c0fa9b0" }
-s3-tokio                = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "c0fa9b0" }
+s3-core                 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "10031c8" }
+s3-tokio                = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "10031c8" }
 tokio                   = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-rustls            = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
 

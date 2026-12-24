@@ -20,12 +20,10 @@ use std::{
     time::Duration,
 };
 
-#[cfg(not(feature = "quic"))]
-use cluster_core::IpCidr;
 use cluster_core::{
-    ClusterPolicy, ControlChannel, ControlEnvelope, ControlTransport, InboundControl,
-    IpFamilyPolicy, MuxFrame, MuxFrameDecoder, MuxOutboundQueue, TransportCapabilities,
-    TransportError, encode_mux_frame,
+    ClusterPolicy, ControlChannel, ControlEnvelope, ControlTransport, InboundControl, MuxFrame,
+    MuxFrameDecoder, MuxOutboundQueue, PeerAddrFilter, TransportCapabilities, TransportError,
+    encode_mux_frame,
 };
 #[cfg(feature = "tls")]
 use rustls::{
@@ -44,41 +42,10 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 #[cfg(feature = "quic")]
-use crate::quic::{PeerAddrFilter, TokioQuicConfig, run_quic_mux_driver};
-
-#[cfg(not(feature = "quic"))]
-#[derive(Clone, Debug)]
-struct PeerAddrFilter {
-    ip_family: IpFamilyPolicy,
-    allowed_cidrs: Vec<IpCidr>,
-}
-
-#[cfg(not(feature = "quic"))]
-impl PeerAddrFilter {
-    fn allows(&self, addr: SocketAddr) -> bool {
-        if !self.ip_family.allows(addr.ip()) {
-            return false;
-        }
-        if !self.allowed_cidrs.is_empty()
-            && !self.allowed_cidrs.iter().any(|c| c.contains(addr.ip()))
-        {
-            return false;
-        }
-        true
-    }
-}
+use crate::quic::{TokioQuicConfig, run_quic_mux_driver};
 
 fn filter_from_policy(policy: Option<&ClusterPolicy>) -> PeerAddrFilter {
-    match policy {
-        Some(p) => PeerAddrFilter {
-            ip_family: p.transport.ip_family,
-            allowed_cidrs: p.security.allowed_peer_cidrs.clone(),
-        },
-        None => PeerAddrFilter {
-            ip_family: IpFamilyPolicy::DualStack,
-            allowed_cidrs: Vec::new(),
-        },
-    }
+    PeerAddrFilter::from_optional_policy(policy)
 }
 
 const MAX_UDP_PACKET_BYTES: usize = 65_535;

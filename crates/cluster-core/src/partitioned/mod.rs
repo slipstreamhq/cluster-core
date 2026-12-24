@@ -8,15 +8,19 @@
 
 pub mod app;
 pub mod engine;
+#[cfg(feature = "std")]
+pub mod host_wal;
 pub mod linearizability;
 pub mod shard;
 pub mod sim;
 pub mod tablet_store;
 
+#[cfg(feature = "std")]
+pub use self::host_wal::LocalWalStore;
 pub use self::{
     app::{
         AppContext, AppOutcome, AppRequest, AppResponse, KeyRoute, KvApp, MetalApp,
-        PartitionHandle, PartitionedApp,
+        PartitionHandle, PartitionedApp, http_status_line,
     },
     engine::{AppHttpResponse, ClusterAction, ClusterEngine},
     linearizability::{

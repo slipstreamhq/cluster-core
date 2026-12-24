@@ -10,6 +10,34 @@ use core::{
 };
 
 pub use http1_core::HttpResponse as AppResponse;
+
+/// Maps an HTTP status code to its standard reason-phrase status line.
+///
+/// Fails closed to `"502 Bad Gateway"` for unrecognized status codes so peer
+/// forwarders never accidentally forge `"200 OK"` on unexpected responses.
+#[must_use]
+pub const fn http_status_line(code: u16) -> &'static str {
+    match code {
+        200 => "200 OK",
+        201 => "201 Created",
+        204 => "204 No Content",
+        400 => "400 Bad Request",
+        401 => "401 Unauthorized",
+        403 => "403 Forbidden",
+        404 => "404 Not Found",
+        405 => "405 Method Not Allowed",
+        409 => "409 Conflict",
+        412 => "412 Precondition Failed",
+        413 => "413 Payload Too Large",
+        422 => "422 Unprocessable Entity",
+        429 => "429 Too Many Requests",
+        500 => "500 Internal Server Error",
+        502 => "502 Bad Gateway",
+        503 => "503 Service Unavailable",
+        504 => "504 Gateway Timeout",
+        _ => "502 Bad Gateway",
+    }
+}
 use serde::Serialize;
 use tablet_topology::{NodeId, RouteRejection};
 

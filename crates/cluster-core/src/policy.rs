@@ -808,3 +808,54 @@ impl ClusterPolicy {
         }
     }
 }
+
+/// Reusable IP-family and CIDR allowlist filter derived from [`ClusterPolicy`].
+///
+/// Transport drivers can evaluate this fail-closed filter before parsing wire
+/// frames or completing handshakes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerAddrFilter {
+    /// Allowed IP address family policy.
+    pub ip_family: IpFamilyPolicy,
+    /// Allowed peer CIDRs (empty permits any IP matching `ip_family`).
+    pub allowed_cidrs: Vec<IpCidr>,
+}
+
+impl PeerAddrFilter {
+    /// Builds a filter enforcing `policy`'s IP family and CIDR allowlist.
+    #[must_use]
+    pub fn from_policy(policy: &ClusterPolicy) -> Self {
+        Self {
+            ip_family: policy.transport.ip_family,
+            allowed_cidrs: policy.security.allowed_peer_cidrs.clone(),
+        }
+    }
+
+    /// Builds a filter from an optional policy, defaulting to dual-stack
+    /// allow-all when `policy` is `None`.
+    #[must_use]
+    pub fn from_optional_policy(policy: Option<&ClusterPolicy>) -> Self {
+        match policy {
+            Some(p) => Self::from_policy(p),
+            None => Self {
+                ip_family: IpFamilyPolicy::DualStack,
+                allowed_cidrs: Vec::new(),
+            },
+        }
+    }
+
+    /// Returns `true` if `addr` satisfies both `ip_family` and `allowed_cidrs`.
+    #[inline]
+    #[must_use]
+    pub fn allows(&self, addr: SocketAddr) -> bool {
+        if !self.ip_family.allows(addr.ip()) {
+            return false;
+        }
+        if !self.allowed_cidrs.is_empty()
+            && !self.allowed_cidrs.iter().any(|c| c.contains(addr.ip()))
+        {
+            return false;
+        }
+        true
+    }
+}

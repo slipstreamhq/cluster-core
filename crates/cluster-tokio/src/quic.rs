@@ -16,8 +16,8 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use cluster_core::{
-    ControlEnvelope, InboundControl, IpCidr, IpFamilyPolicy, MuxFrame, MuxFrameDecoder,
-    MuxOutboundQueue, encode_mux_frame,
+    ControlEnvelope, InboundControl, MuxFrame, MuxFrameDecoder, MuxOutboundQueue, PeerAddrFilter,
+    encode_mux_frame,
 };
 use quinn_proto::{
     ClientConfig as QuinnClientConfig, Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint,
@@ -126,26 +126,6 @@ fn default_quic_transport_config() -> Arc<TransportConfig> {
     cfg.initial_mtu(1232);
     cfg.enable_segmentation_offload(false);
     Arc::new(cfg)
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct PeerAddrFilter {
-    pub(crate) ip_family: IpFamilyPolicy,
-    pub(crate) allowed_cidrs: Vec<IpCidr>,
-}
-
-impl PeerAddrFilter {
-    pub(crate) fn allows(&self, addr: SocketAddr) -> bool {
-        if !self.ip_family.allows(addr.ip()) {
-            return false;
-        }
-        if !self.allowed_cidrs.is_empty()
-            && !self.allowed_cidrs.iter().any(|c| c.contains(addr.ip()))
-        {
-            return false;
-        }
-        true
-    }
 }
 
 struct TxStreamState {

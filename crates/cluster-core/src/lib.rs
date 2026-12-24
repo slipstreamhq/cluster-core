@@ -54,8 +54,8 @@ pub use crate::{
     },
     policy::{
         AdminPolicy, ClusterPolicy, ClusterProfile, HandoffPolicy, HandoffStrategy, IpCidr,
-        IpFamilyPolicy, PlacementPolicy, PolicyHook, PolicyViolation, SbrPolicy, SecurityPolicy,
-        SharedPolicyHook, TopologyMode, TopologyPolicy, TransportPolicy,
+        IpFamilyPolicy, PeerAddrFilter, PlacementPolicy, PolicyHook, PolicyViolation, SbrPolicy,
+        SecurityPolicy, SharedPolicyHook, TopologyMode, TopologyPolicy, TransportPolicy,
     },
     state_machine::TopologyRaftSm,
     transport::{
@@ -79,5 +79,8 @@ pub use crate::partitioned::{
     LinearizabilityError, LinearizabilityHistory, LocalShardEngine, MetalApp, PartitionHandle,
     PartitionState, PartitionedApp, RemoteShardTabletMeta, SetHistory, SetOp, SetOpKind,
     SetOutcome, ShardEffect, ShardTopologySnapshot, SimAppCluster, SimFaultConfig, TabletData,
-    TabletStore, parse_snapshot_key_epoch, tablet_snapshot_key, tablet_snapshot_prefix,
+    TabletStore, http_status_line, parse_snapshot_key_epoch, tablet_snapshot_key,
+    tablet_snapshot_prefix,
 };
+#[cfg(all(feature = "std", feature = "partitioned"))]
+pub use crate::partitioned::LocalWalStore;

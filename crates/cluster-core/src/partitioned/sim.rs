@@ -22,11 +22,12 @@ use journal_core::{RecoveryMode, encode_event_frame, encode_segment_header, scan
 use tablet_topology::{NodeId, TabletId};
 
 use crate::{
-    discovery::{ClusterBootConfig, SeedPeer},
+    discovery::{ClusterBootConfig, SeedPeer, select_obsolete_snapshot_keys},
     partitioned::{
         app::{AppOutcome, AppRequest, AppResponse, PartitionedApp},
         engine::{ClusterAction, ClusterEngine},
         linearizability::ClusterSafetyViolation,
+        tablet_store::{TabletWalRecord, decode_tablet_wal_body, encode_tablet_wal_body},
     },
     policy::{ClusterPolicy, ClusterProfile, TopologyMode},
     transport::ControlChannel,
@@ -68,6 +69,8 @@ pub struct SimFaultConfig {
 struct SimDisk {
     raft_state: Option<Vec<u8>>,
     tablet_wal: Vec<u8>,
+    tablet_wal_seq: u64,
+    checkpointed_watermarks: BTreeMap<u32, (u64, u64)>,
     last_config: ClusterBootConfig,
     last_ip: IpAddr,
     last_epoch: u64,
@@ -137,6 +140,8 @@ pub struct SimAppCluster<A: PartitionedApp> {
     clock_drift_ppm: BTreeMap<u32, i32>,
     pending_packets: Vec<PendingPacket>,
     pending_s3: Vec<PendingS3>,
+    pending_durable_http: BTreeMap<(u32, u64), Result<AppResponse, AppResponse>>,
+    durable_http_templates: BTreeMap<(u32, u64), AppResponse>,
     leaders_by_term: BTreeMap<u64, u32>,
     max_active_epoch: BTreeMap<u32, u64>,
 }
@@ -177,6 +182,8 @@ impl<A: PartitionedApp> SimAppCluster<A> {
             clock_drift_ppm: BTreeMap::new(),
             pending_packets: Vec::new(),
             pending_s3: Vec::new(),
+            pending_durable_http: BTreeMap::new(),
+            durable_http_templates: BTreeMap::new(),
             leaders_by_term: BTreeMap::new(),
             max_active_epoch: BTreeMap::new(),
         }
@@ -549,22 +556,50 @@ impl<A: PartitionedApp> SimAppCluster<A> {
         let swim_port = cfg.mux_port.unwrap_or(cfg.swim_port);
         let raft_port = cfg.mux_port.unwrap_or(cfg.raft_port);
         let saved_cfg = cfg.clone();
-        let engine = ClusterEngine::new(cfg, local_ip, epoch, persisted_raft, self.now_ns);
+        let mut engine = ClusterEngine::new(cfg, local_ip, epoch, persisted_raft, self.now_ns);
         let node_id = engine.node_id();
-        self.disks
-            .entry(node_id)
-            .and_modify(|d| {
-                d.last_config = saved_cfg.clone();
-                d.last_ip = local_ip;
-                d.last_epoch = epoch;
-            })
-            .or_insert_with(|| SimDisk {
-                raft_state: persisted_raft.map(|b| b.to_vec()),
-                tablet_wal: encode_segment_header().to_vec(),
-                last_config: saved_cfg,
-                last_ip: local_ip,
-                last_epoch: epoch,
-            });
+        let recovered_records = if let Some(disk) = self.disks.get_mut(&node_id) {
+            disk.last_config = saved_cfg;
+            disk.last_ip = local_ip;
+            disk.last_epoch = epoch;
+            if let Ok(scan) = scan_segment(
+                &disk.tablet_wal,
+                MAX_SIM_WAL_FRAME_BYTES,
+                RecoveryMode::TruncateTail,
+            ) {
+                let valid_end = scan.valid_end_offset;
+                let mut recs = Vec::with_capacity(scan.frames.len());
+                for f in scan.frames {
+                    disk.tablet_wal_seq = disk.tablet_wal_seq.max(f.seq_nr);
+                    if let Ok(rec) = decode_tablet_wal_body(f.payload) {
+                        recs.push(rec);
+                    }
+                }
+                if scan.truncated_tail_bytes > 0 {
+                    disk.tablet_wal.truncate(valid_end);
+                }
+                recs
+            } else {
+                Vec::new()
+            }
+        } else {
+            self.disks.insert(
+                node_id,
+                SimDisk {
+                    raft_state: persisted_raft.map(|b| b.to_vec()),
+                    tablet_wal: encode_segment_header().to_vec(),
+                    tablet_wal_seq: 0,
+                    checkpointed_watermarks: BTreeMap::new(),
+                    last_config: saved_cfg,
+                    last_ip: local_ip,
+                    last_epoch: epoch,
+                },
+            );
+            Vec::new()
+        };
+        if !recovered_records.is_empty() {
+            let _ = engine.load_recovered_tablet_wal(recovered_records);
+        }
         self.nodes.insert(
             node_id,
             SimNode {
@@ -619,6 +654,44 @@ impl<A: PartitionedApp> SimAppCluster<A> {
     pub fn corrupt_tablet_wal_tail(&mut self, node_id: u32, trailing_junk: &[u8]) {
         if let Some(disk) = self.disks.get_mut(&node_id) {
             disk.tablet_wal.extend_from_slice(trailing_junk);
+        }
+    }
+
+    /// Hard-kills `node_id` AND permanently destroys its local Raft & tablet WAL
+    /// disk (simulating whole-node hardware / NVMe loss).
+    pub fn kill_and_wipe_node(&mut self, node_id: u32) {
+        self.kill_node(node_id);
+        self.disks.remove(&node_id);
+    }
+
+    /// Current byte length of `node_id`'s simulated `tablet.wal` segment.
+    #[must_use]
+    pub fn tablet_wal_bytes(&self, node_id: u32) -> usize {
+        self.disks.get(&node_id).map_or(0, |d| d.tablet_wal.len())
+    }
+
+    /// Recovers all intact decoded [`TabletWalRecord`]s from `node_id`'s
+    /// simulated disk, returning `(records, truncated_tail_bytes)`.
+    #[must_use]
+    pub fn recover_tablet_wal_records(&self, node_id: u32) -> (Vec<TabletWalRecord>, usize) {
+        let Some(disk) = self.disks.get(&node_id) else {
+            return (Vec::new(), 0);
+        };
+        match scan_segment(
+            &disk.tablet_wal,
+            MAX_SIM_WAL_FRAME_BYTES,
+            RecoveryMode::TruncateTail,
+        ) {
+            Ok(scan) => {
+                let mut recs = Vec::with_capacity(scan.frames.len());
+                for f in scan.frames {
+                    if let Ok(rec) = decode_tablet_wal_body(f.payload) {
+                        recs.push(rec);
+                    }
+                }
+                (recs, scan.truncated_tail_bytes)
+            }
+            Err(_) => (Vec::new(), disk.tablet_wal.len()),
         }
     }
 
@@ -966,13 +1039,100 @@ impl<A: PartitionedApp> SimAppCluster<A> {
             let local_ns = node.local_now_ns;
             node.engine.dispatch_http(&mut node.app, &req, local_ns)
         };
-        if !actions.is_empty() {
-            let queue = actions.into_iter().map(|a| (node_id, a)).collect();
-            self.drain_actions(queue);
-        }
+        self.finish_http_outcome(node_id, method, path, raw_path, body, outcome, actions, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_http_outcome(
+        &mut self,
+        node_id: u32,
+        method: &str,
+        path: &str,
+        raw_path: &str,
+        body: &[u8],
+        outcome: AppOutcome,
+        actions: Vec<ClusterAction>,
+        is_forwarded: bool,
+    ) -> AppResponse {
         match outcome {
-            AppOutcome::Respond(resp) => resp,
+            AppOutcome::Respond(resp) => {
+                if !actions.is_empty() {
+                    let queue = actions.into_iter().map(|a| (node_id, a)).collect();
+                    self.drain_actions(queue);
+                }
+                resp
+            }
+            AppOutcome::PersistThenRespond {
+                tablet_id,
+                epoch,
+                lsn,
+                response,
+            } => {
+                let wal_failed = self.disk_fail_nodes.contains(&node_id);
+                if !actions.is_empty() {
+                    let queue = actions.into_iter().map(|a| (node_id, a)).collect();
+                    self.drain_actions(queue);
+                }
+                if wal_failed {
+                    if let Some(node) = self.nodes.get_mut(&node_id) {
+                        node.engine.abort_staged_write(tablet_id, lsn, false);
+                    }
+                    return AppResponse::error_json("503 Service Unavailable", "wal_persist_failed");
+                }
+                if let Some(node) = self.nodes.get_mut(&node_id) {
+                    let local_ns = node.local_now_ns;
+                    match node
+                        .engine
+                        .commit_staged_write(tablet_id, epoch, lsn, local_ns)
+                    {
+                        Ok(_) => response,
+                        Err(err) => AppResponse::error_json("503 Service Unavailable", err),
+                    }
+                } else {
+                    AppResponse::service_unavailable("node offline")
+                }
+            }
+            AppOutcome::DeferDurableS3 {
+                durable_write_id,
+                response,
+                ..
+            } => {
+                self.durable_http_templates
+                    .insert((node_id, durable_write_id), response);
+                if !actions.is_empty() {
+                    let queue = actions.into_iter().map(|a| (node_id, a)).collect();
+                    self.drain_actions(queue);
+                }
+                for _ in 0..250 {
+                    if let Some(res) = self
+                        .pending_durable_http
+                        .remove(&(node_id, durable_write_id))
+                    {
+                        self.durable_http_templates
+                            .remove(&(node_id, durable_write_id));
+                        return match res {
+                            Ok(r) | Err(r) => r,
+                        };
+                    }
+                    if !self.nodes.contains_key(&node_id) {
+                        self.durable_http_templates
+                            .remove(&(node_id, durable_write_id));
+                        return AppResponse::service_unavailable("node offline");
+                    }
+                    self.step(20);
+                }
+                self.durable_http_templates
+                    .remove(&(node_id, durable_write_id));
+                AppResponse::error_json("504 Gateway Timeout", "durable_s3_timeout")
+            }
             AppOutcome::Forward { owner_node, .. } => {
+                if !actions.is_empty() {
+                    let queue = actions.into_iter().map(|a| (node_id, a)).collect();
+                    self.drain_actions(queue);
+                }
+                if is_forwarded {
+                    return AppResponse::service_unavailable("forward loop");
+                }
                 if self.paused_nodes.contains(&owner_node)
                     || self.is_link_dropped(node_id, owner_node)
                     || self.is_link_dropped(owner_node, node_id)
@@ -990,14 +1150,9 @@ impl<A: PartitionedApp> SimAppCluster<A> {
                         .engine
                         .dispatch_http(&mut owner.app, &fwd_req, local_ns)
                 };
-                if !fwd_acts.is_empty() {
-                    let queue = fwd_acts.into_iter().map(|a| (owner_node, a)).collect();
-                    self.drain_actions(queue);
-                }
-                match fwd_out {
-                    AppOutcome::Respond(r) => r,
-                    _ => AppResponse::service_unavailable("forward loop"),
-                }
+                self.finish_http_outcome(
+                    owner_node, method, path, raw_path, body, fwd_out, fwd_acts, true,
+                )
             }
             AppOutcome::ForwardLocalCore { .. } => {
                 AppResponse::service_unavailable("unexpected multi-core forward in single-core sim")
@@ -1190,26 +1345,87 @@ impl<A: PartitionedApp> SimAppCluster<A> {
                 }
                 ClusterAction::PersistTabletWal {
                     tablet_id,
+                    epoch,
                     lsn,
                     payload,
                 } => {
-                    if !self.disk_fail_nodes.contains(&from_id)
-                        && let Some(disk) = self.disks.get_mut(&from_id)
+                    self.append_sim_tablet_wal(from_id, tablet_id, epoch, lsn, &payload);
+                }
+                ClusterAction::CompactTabletWal {
+                    tablet_id,
+                    epoch,
+                    checkpointed_lsn,
+                } => {
+                    self.compact_sim_tablet_wal(from_id, tablet_id, epoch, checkpointed_lsn);
+                }
+                ClusterAction::S3GcTabletSnapshots {
+                    prefix,
+                    confirmed_key,
+                    retain_count,
+                    ..
+                } => {
+                    let keys: Vec<String> = self
+                        .s3_objects
+                        .keys()
+                        .filter(|k| k.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    for obsolete in
+                        select_obsolete_snapshot_keys(keys, &confirmed_key, retain_count)
                     {
-                        if disk.tablet_wal.is_empty() {
-                            disk.tablet_wal
-                                .extend_from_slice(&encode_segment_header());
-                        }
-                        let pid = format!("tablet-{tablet_id:04}");
-                        let _ = encode_event_frame(
-                            &pid,
-                            lsn,
-                            self.now_ns,
-                            &payload,
-                            MAX_SIM_WAL_FRAME_BYTES,
-                            &mut disk.tablet_wal,
-                        );
+                        self.s3_objects.remove(&obsolete);
                     }
+                }
+                ClusterAction::CompleteDurableS3Write(done) => {
+                    let template = self
+                        .durable_http_templates
+                        .get(&(from_id, done.durable_write_id))
+                        .cloned();
+                    let resp = if done.ok {
+                        if self.disk_fail_nodes.contains(&from_id) {
+                            if let Some(node) = self.nodes.get_mut(&from_id) {
+                                node.engine.abort_staged_write(done.tablet_id, done.lsn, false);
+                            }
+                            Err(AppResponse::error_json(
+                                "503 Service Unavailable",
+                                "wal_persist_failed",
+                            ))
+                        } else {
+                            self.append_sim_tablet_wal(
+                                from_id,
+                                done.tablet_id,
+                                done.epoch,
+                                done.lsn,
+                                &done.wal_payload,
+                            );
+                            if let Some(node) = self.nodes.get_mut(&from_id) {
+                                let local_ns = node.local_now_ns;
+                                match node.engine.commit_staged_durable_s3(
+                                    done.tablet_id,
+                                    done.epoch,
+                                    done.lsn,
+                                    done.key,
+                                    done.etag,
+                                    local_ns,
+                                ) {
+                                    Ok(_) => Ok(template.unwrap_or_else(|| {
+                                        AppResponse::ok_json(b"{\"ok\":true}".to_vec())
+                                    })),
+                                    Err(err) => Err(AppResponse::error_json(
+                                        "503 Service Unavailable",
+                                        err,
+                                    )),
+                                }
+                            } else {
+                                Err(AppResponse::service_unavailable("node offline"))
+                            }
+                        }
+                    } else {
+                        let msg = done.error.as_deref().unwrap_or("s3_durable_write_failed");
+                        Err(AppResponse::error_json("503 Service Unavailable", msg))
+                    };
+                    self.pending_durable_http
+                        .insert((from_id, done.durable_write_id), resp);
                 }
                 ClusterAction::SendSwimUdp { to, payload } => {
                     self.deliver_packet(from_id, to, ControlChannel::Swim, payload, &mut queue);
@@ -1273,6 +1489,86 @@ impl<A: PartitionedApp> SimAppCluster<A> {
                 _ => {}
             }
         }
+    }
+
+    fn append_sim_tablet_wal(
+        &mut self,
+        node_id: u32,
+        tablet_id: u32,
+        epoch: u64,
+        lsn: u64,
+        payload: &[u8],
+    ) {
+        if self.disk_fail_nodes.contains(&node_id) {
+            return;
+        }
+        if let Some(disk) = self.disks.get_mut(&node_id) {
+            if disk.tablet_wal.is_empty() {
+                disk.tablet_wal
+                    .extend_from_slice(&encode_segment_header());
+            }
+            disk.tablet_wal_seq = disk.tablet_wal_seq.saturating_add(1);
+            let pid = format!("tablet-{tablet_id:04}");
+            let body = encode_tablet_wal_body(tablet_id, epoch, lsn, payload);
+            let _ = encode_event_frame(
+                &pid,
+                disk.tablet_wal_seq,
+                self.now_ns,
+                &body,
+                MAX_SIM_WAL_FRAME_BYTES,
+                &mut disk.tablet_wal,
+            );
+        }
+    }
+
+    fn compact_sim_tablet_wal(
+        &mut self,
+        node_id: u32,
+        tablet_id: u32,
+        epoch: u64,
+        checkpointed_lsn: u64,
+    ) {
+        let Some(disk) = self.disks.get_mut(&node_id) else {
+            return;
+        };
+        let entry = disk
+            .checkpointed_watermarks
+            .entry(tablet_id)
+            .or_insert((0, 0));
+        if (epoch, checkpointed_lsn) > *entry {
+            *entry = (epoch, checkpointed_lsn);
+        }
+        if disk.tablet_wal.len() < 4096 {
+            return;
+        }
+        let Ok(scan) = scan_segment(
+            &disk.tablet_wal,
+            MAX_SIM_WAL_FRAME_BYTES,
+            RecoveryMode::TruncateTail,
+        ) else {
+            return;
+        };
+        let mut next = encode_segment_header().to_vec();
+        for f in scan.frames {
+            let keep = match decode_tablet_wal_body(f.payload) {
+                Ok(rec) => disk
+                    .checkpointed_watermarks
+                    .get(&rec.tablet_id)
+                    .is_none_or(|&(we, wl)| (rec.epoch, rec.lsn) > (we, wl)),
+                Err(_) => false,
+            };
+            if keep {
+                let _ = encode_event_frame(
+                    f.persistence_id,
+                    f.seq_nr,
+                    f.timestamp_ns,
+                    f.payload,
+                    MAX_SIM_WAL_FRAME_BYTES,
+                    &mut next,
+                );
+            }
+        }
+        disk.tablet_wal = next;
     }
 
     fn deliver_packet(

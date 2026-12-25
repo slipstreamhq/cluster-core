@@ -13,7 +13,10 @@ use tablet_topology::{NodeId, TabletId, TabletOwner, TabletTable};
 
 use crate::partitioned::{
     app::{AppContext, AppOutcome, AppRequest, PartitionedApp},
-    tablet_store::{KvPartition, PartitionState, TabletStore},
+    tablet_store::{
+        KvPartition, PartitionState, TabletStore, TabletWalRecord, parse_snapshot_key_epoch,
+        tablet_snapshot_key,
+    },
 };
 
 /// Core-0 metadata cache for a locally owned virtual tablet whose live
@@ -123,10 +126,30 @@ pub enum ShardEffect {
     PersistTabletWal {
         /// Owning virtual tablet ID.
         tablet_id: u32,
+        /// Committed ownership epoch at which this mutation was staged.
+        epoch: u64,
         /// Monotonic tablet mutation sequence number.
         lsn: u64,
         /// Encoded mutation payload.
         payload: Vec<u8>,
+    },
+    /// Execute a synchronous `?durable=s3` snapshot PUT on Core 0's S3 worker
+    /// before committing this staged write on the owning AP core.
+    DurableS3Put {
+        /// Unique correlation ID returned in [`AppOutcome::DeferDurableS3`].
+        durable_write_id: u64,
+        /// Virtual tablet ID.
+        tablet_id: u32,
+        /// Committed ownership epoch.
+        epoch: u64,
+        /// Candidate tablet LSN.
+        lsn: u64,
+        /// Target S3 snapshot object key.
+        key: String,
+        /// Complete CRC32C-framed candidate snapshot bytes.
+        bytes: Vec<u8>,
+        /// Encoded tablet WAL payload (for Core-0 fallback WAL on single-queue disks).
+        wal_payload: Vec<u8>,
     },
     /// Report updated tablet durability/telemetry metadata to Core 0.
     ReportTabletMeta {
@@ -143,12 +166,23 @@ pub enum ShardEffect {
     TriggerAllCheckpoints,
 }
 
+#[derive(Clone, Debug)]
+struct StagedShardWrite {
+    epoch: u64,
+    lsn: u64,
+    payload: Vec<u8>,
+    durable_write_id: Option<u64>,
+}
+
 /// Lock-free per-core virtual-tablet data-plane engine executed on AP RSS cores.
 pub struct LocalShardEngine<P: PartitionState = KvPartition> {
     shard_id: usize,
     num_shards: usize,
     topology: ShardTopologySnapshot,
     store: TabletStore<P>,
+    staged_writes: BTreeMap<u32, StagedShardWrite>,
+    recovered_wal: BTreeMap<u32, Vec<TabletWalRecord>>,
+    next_durable_write_id: u64,
 }
 
 impl<P: PartitionState> core::fmt::Debug for LocalShardEngine<P> {
@@ -167,12 +201,246 @@ impl<P: PartitionState> LocalShardEngine<P> {
     #[must_use]
     pub fn new(shard_id: usize, num_shards: usize, topology: ShardTopologySnapshot) -> Self {
         let total = num_shards.max(1);
+        let id = shard_id.min(total - 1);
         Self {
-            shard_id: shard_id.min(total - 1),
+            shard_id: id,
             num_shards: total,
             topology,
             store: TabletStore::new(),
+            staged_writes: BTreeMap::new(),
+            recovered_wal: BTreeMap::new(),
+            next_durable_write_id: ((id as u64) << 48) | 1,
         }
+    }
+
+    /// Loads recovered CRC32C tablet WAL records for tablets hashed onto this
+    /// shard. Immediately replays records for locally owned, non-hydrating
+    /// tablets matching the current ownership epoch, and retains records for
+    /// hydrating or not-yet-activated tablets until snapshot installation.
+    ///
+    /// Returns the total number of records immediately replayed.
+    pub fn load_recovered_tablet_wal(&mut self, records: Vec<TabletWalRecord>) -> usize {
+        for rec in records {
+            if self.owns_tablet_slot(rec.tablet_id) {
+                self.recovered_wal
+                    .entry(rec.tablet_id)
+                    .or_default()
+                    .push(rec);
+            }
+        }
+        let local_node = NodeId(self.topology.node_id);
+        let tids: Vec<u32> = self.recovered_wal.keys().copied().collect();
+        let mut replayed_total = 0usize;
+        for tid in tids {
+            let Some(owner) = self.topology.owner(tid) else {
+                continue;
+            };
+            if owner.node != local_node
+                || self.topology.is_hydrating(tid)
+                || self.topology.is_draining(tid)
+                || self.store.get_tablet(tid).is_some_and(|t| t.hydrating)
+            {
+                continue;
+            }
+            let owner_epoch = owner.epoch.as_u64();
+            let min_lsn = self.store.get_tablet(tid).map_or(0, |t| t.lsn);
+            if let Some(recs) = self.recovered_wal.get(&tid).cloned()
+                && let Ok(n) = self.store.replay_wal_records(tid, &recs, owner_epoch, min_lsn)
+            {
+                replayed_total = replayed_total.saturating_add(n);
+            }
+            if let Some(recs) = self.recovered_wal.get_mut(&tid) {
+                recs.retain(|r| r.epoch > owner_epoch);
+                if recs.is_empty() {
+                    self.recovered_wal.remove(&tid);
+                }
+            }
+        }
+        replayed_total
+    }
+
+    /// Returns `true` if `tablet_id` is currently marked dirty for checkpointing.
+    #[inline]
+    #[must_use]
+    pub fn is_tablet_dirty(&self, tablet_id: u32) -> bool {
+        self.store.get_tablet(tablet_id).is_some_and(|t| t.dirty)
+    }
+
+    /// Returns `true` if `tablet_id` has an uncommitted staged write in flight.
+    #[inline]
+    #[must_use]
+    pub fn has_staged_write(&self, tablet_id: u32) -> bool {
+        self.staged_writes.contains_key(&tablet_id)
+    }
+
+    pub(crate) fn stage_wal_write(
+        &mut self,
+        tablet_id: u32,
+        epoch: u64,
+        payload: Vec<u8>,
+    ) -> Result<u64, &'static str> {
+        if self.staged_writes.contains_key(&tablet_id) {
+            return Err("tablet_busy");
+        }
+        let lsn = self.store.next_lsn(tablet_id);
+        self.staged_writes.insert(
+            tablet_id,
+            StagedShardWrite {
+                epoch,
+                lsn,
+                payload,
+                durable_write_id: None,
+            },
+        );
+        Ok(lsn)
+    }
+
+    pub(crate) fn stage_durable_s3_write(
+        &mut self,
+        tablet_id: u32,
+        epoch: u64,
+        payload: Vec<u8>,
+    ) -> Result<(u64, u64, String, Vec<u8>), &'static str> {
+        if !self.topology.s3_enabled {
+            return Err("s3_not_enabled");
+        }
+        if self.staged_writes.contains_key(&tablet_id) {
+            return Err("tablet_busy");
+        }
+        let lsn = self.store.next_lsn(tablet_id);
+        let bytes = self.store.encode_candidate_snapshot(tablet_id, lsn, &payload)?;
+        let key = tablet_snapshot_key(&self.topology.cluster_name, tablet_id, epoch, lsn);
+        let id = self.next_durable_write_id;
+        self.next_durable_write_id = id.saturating_add(1);
+        self.staged_writes.insert(
+            tablet_id,
+            StagedShardWrite {
+                epoch,
+                lsn,
+                payload,
+                durable_write_id: Some(id),
+            },
+        );
+        Ok((id, lsn, key, bytes))
+    }
+
+    /// Returns the staged WAL payload for `(tablet_id, epoch, lsn)`, if present.
+    #[must_use]
+    pub fn staged_wal_payload(&self, tablet_id: u32, epoch: u64, lsn: u64) -> Option<Vec<u8>> {
+        self.staged_writes
+            .get(&tablet_id)
+            .filter(|w| w.epoch == epoch && w.lsn == lsn)
+            .map(|w| w.payload.clone())
+    }
+
+    /// Returns `true` if `(tablet_id, epoch, lsn)` can safely commit right now.
+    #[must_use]
+    pub fn can_commit_staged_write(
+        &self,
+        tablet_id: u32,
+        epoch: u64,
+        lsn: u64,
+        now_ns: u64,
+    ) -> bool {
+        if self.topology.is_quorum_lost(now_ns)
+            || self.topology.is_draining(tablet_id)
+            || self.topology.is_hydrating(tablet_id)
+        {
+            return false;
+        }
+        let owned = self.topology.owner(tablet_id).is_some_and(|o| {
+            o.node == NodeId(self.topology.node_id) && o.epoch.as_u64() == epoch
+        });
+        owned
+            && self
+                .staged_writes
+                .get(&tablet_id)
+                .is_some_and(|w| w.epoch == epoch && w.lsn == lsn)
+    }
+
+    /// Commits a previously staged local WAL write into this shard's
+    /// [`TabletStore`] AFTER durable WAL persistence succeeds.
+    ///
+    /// Returns the updated `item_count` on success.
+    pub fn commit_staged_write(
+        &mut self,
+        tablet_id: u32,
+        epoch: u64,
+        lsn: u64,
+        now_ns: u64,
+    ) -> Result<u64, &'static str> {
+        if !self.can_commit_staged_write(tablet_id, epoch, lsn, now_ns) {
+            self.abort_staged_write(tablet_id, lsn, true);
+            return Err("quorum_or_ownership_lost");
+        }
+        let Some(staged) = self.staged_writes.remove(&tablet_id) else {
+            return Err("missing_staged_write");
+        };
+        let items = self
+            .store
+            .apply_committed_wal(tablet_id, lsn, &staged.payload)?;
+        self.recovered_wal.remove(&tablet_id);
+        Ok(items)
+    }
+
+    /// Commits a previously staged `?durable=s3` write into this shard's
+    /// [`TabletStore`] AFTER both S3 PUT and local WAL persistence succeed.
+    ///
+    /// Returns the updated `item_count` on success.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_staged_durable_s3(
+        &mut self,
+        tablet_id: u32,
+        epoch: u64,
+        lsn: u64,
+        s3_key: String,
+        s3_etag: Option<String>,
+        now_ns: u64,
+    ) -> Result<u64, &'static str> {
+        if !self.can_commit_staged_write(tablet_id, epoch, lsn, now_ns) {
+            self.abort_staged_write(tablet_id, lsn, true);
+            return Err("quorum_or_ownership_lost");
+        }
+        let Some(staged) = self.staged_writes.remove(&tablet_id) else {
+            return Err("missing_staged_write");
+        };
+        let items = self
+            .store
+            .apply_committed_wal(tablet_id, lsn, &staged.payload)?;
+        let t = self.store.tablet_mut(tablet_id);
+        if t.lsn <= lsn {
+            t.dirty = false;
+        }
+        t.last_checkpoint_ns = now_ns;
+        t.last_s3_key = Some(s3_key);
+        t.last_s3_etag = s3_etag;
+        self.recovered_wal.remove(&tablet_id);
+        Ok(items)
+    }
+
+    /// Aborts a previously staged write without mutating [`TabletStore`].
+    ///
+    /// Pass `wal_hit_disk = true` if the WAL record was already written to disk
+    /// (preventing LSN reuse on subsequent writes).
+    pub fn abort_staged_write(&mut self, tablet_id: u32, lsn: u64, wal_hit_disk: bool) {
+        if self
+            .staged_writes
+            .get(&tablet_id)
+            .is_some_and(|w| w.lsn == lsn)
+        {
+            self.staged_writes.remove(&tablet_id);
+            if wal_hit_disk {
+                self.store.bump_lsn_floor(tablet_id, lsn);
+            }
+        }
+    }
+
+    /// Returns the `durable_write_id` of any staged durable S3 write on `tablet_id`.
+    #[must_use]
+    pub fn staged_durable_write_id(&self, tablet_id: u32) -> Option<u64> {
+        self.staged_writes
+            .get(&tablet_id)
+            .and_then(|w| w.durable_write_id)
     }
 
     /// 0-based local core / shard index owned by this engine.
@@ -265,10 +533,11 @@ impl<P: PartitionState> LocalShardEngine<P> {
         self.store.encode_tablet_snapshot(tablet_id)
     }
 
-    /// Installs a hydrated snapshot (or clears hydration when `raw_snapshot` is `None`).
+    /// Installs a hydrated snapshot (or clears hydration when `raw_snapshot` is `None`),
+    /// replaying any epoch-matched local WAL records newer than the hydrated snapshot.
     ///
-    /// Fails closed: `hydrating_tablets` is ONLY cleared after CRC32C verification
-    /// and partition decode succeed.
+    /// Fails closed: `hydrating_tablets` is ONLY cleared after CRC32C verification,
+    /// partition decode, and WAL replay succeed.
     pub fn install_tablet_snapshot(
         &mut self,
         tablet_id: u32,
@@ -277,26 +546,48 @@ impl<P: PartitionState> LocalShardEngine<P> {
         s3_etag: Option<String>,
         now_ns: u64,
     ) -> Result<(u64, u64), &'static str> {
-        match raw_snapshot {
+        let hydrated_epoch = s3_key.as_deref().and_then(parse_snapshot_key_epoch);
+        let installed_lsn = match raw_snapshot {
             Some(raw) => {
-                let lsn = self
-                    .store
-                    .install_tablet_snapshot(tablet_id, raw, s3_key, s3_etag, now_ns)?;
-                self.topology.hydrating_tablets.remove(&tablet_id);
-                let items = self
-                    .store
-                    .get_tablet(tablet_id)
-                    .map_or(0, |t| t.state.item_count());
-                Ok((lsn, items))
+                self.store
+                    .install_tablet_snapshot(tablet_id, raw, s3_key, s3_etag, now_ns)?
             }
             None => {
-                self.topology.hydrating_tablets.remove(&tablet_id);
                 let t = self.store.tablet_mut(tablet_id);
                 t.hydrating = false;
                 t.last_checkpoint_ns = now_ns;
-                Ok((t.lsn, t.state.item_count()))
+                t.lsn
+            }
+        };
+        let owner_epoch = self
+            .topology
+            .owner(tablet_id)
+            .filter(|o| o.node == NodeId(self.topology.node_id))
+            .map_or(0, |o| o.epoch.as_u64());
+        if owner_epoch > 0
+            && hydrated_epoch.is_none_or(|he| owner_epoch >= he)
+            && let Some(recs) = self.recovered_wal.get(&tablet_id).cloned()
+        {
+            let min_lsn = if hydrated_epoch == Some(owner_epoch) {
+                installed_lsn
+            } else {
+                0
+            };
+            self.store
+                .replay_wal_records(tablet_id, &recs, owner_epoch, min_lsn)?;
+            if let Some(rem) = self.recovered_wal.get_mut(&tablet_id) {
+                rem.retain(|r| r.epoch > owner_epoch);
+                if rem.is_empty() {
+                    self.recovered_wal.remove(&tablet_id);
+                }
             }
         }
+        self.topology.hydrating_tablets.remove(&tablet_id);
+        let (lsn, items) = self
+            .store
+            .get_tablet(tablet_id)
+            .map_or((installed_lsn, 0), |t| (t.lsn, t.state.item_count()));
+        Ok((lsn, items))
     }
 
     /// Marks `tablet_id` as checkpointed through `uploaded_lsn`.
@@ -325,6 +616,8 @@ impl<P: PartitionState> LocalShardEngine<P> {
     pub fn drop_tablet(&mut self, tablet_id: u32) {
         self.topology.draining_tablets.remove(&tablet_id);
         self.topology.hydrating_tablets.remove(&tablet_id);
+        self.staged_writes.remove(&tablet_id);
+        self.recovered_wal.remove(&tablet_id);
         self.store.drop_tablet(tablet_id);
     }
 }

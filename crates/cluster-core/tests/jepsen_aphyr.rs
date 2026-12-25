@@ -1077,9 +1077,20 @@ fn aphyr_sigstop_pause_clock_strobe_and_multicore_ap_lease_expiry() {
     let put_path = format!("/kv/{ap_key}");
     let req_ok = cluster_core::AppRequest::new("PUT", &put_path, &put_path, b"live-before-stall");
     let (out_before, _) = ap_shard.dispatch_http(&mut app, &req_ok, deadline);
+    let (staged_tid, staged_ep, staged_lsn) = match out_before {
+        cluster_core::AppOutcome::PersistThenRespond {
+            tablet_id,
+            epoch,
+            lsn,
+            ref response,
+        } if response.status == "200 OK" => (tablet_id, epoch, lsn),
+        other => panic!("AP core write at t == deadline MUST stage 200 OK, got {other:?}"),
+    };
     assert!(
-        matches!(out_before, cluster_core::AppOutcome::Respond(ref r) if r.status == "200 OK"),
-        "AP core write at t == deadline MUST succeed, got {out_before:?}"
+        ap_shard
+            .commit_staged_write(staged_tid, staged_ep, staged_lsn, deadline)
+            .is_ok(),
+        "AP core commit at t == deadline MUST succeed"
     );
 
     // Core 0 stalls (NO UpdateTopology arrives!), AP core clock crosses `deadline + 1`!
@@ -1613,4 +1624,371 @@ fn run_kitchen_sink_seed(seed: u64) {
     if let Err(err) = set_hist.check() {
         panic!("seed={seed} Set-Append monotonicity violation: {err}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Wave 7C.1: RPO = 0 WAL Replay, Fail-Closed EIO, ?durable=s3 & S3 GC
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rpo_zero_wal_replay_fail_closed_eio_durable_s3_and_bounded_gc() {
+    use cluster_core::{
+        KvPartition, LocalWalStore, PartitionState, decode_tablet_wal_body,
+        select_obsolete_snapshot_keys, tablet_snapshot_prefix,
+    };
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    // 1. Build a 3-node cluster with a long 60s S3 checkpoint interval so
+    //    background S3 checkpoints NEVER fire during our crash-before-checkpoint test!
+    let mut sim = SimAppCluster::<KvApp>::new(12).with_seed(0x7C01_9001);
+    let voters = vec![1, 2, 3];
+    let seeds: Vec<cluster_core::SeedPeer> = (1..=3u32)
+        .map(|id| cluster_core::SeedPeer {
+            node_id: id,
+            swim_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 42, 10 + id as u8)), 7946),
+        })
+        .collect();
+    for id in 1..=3u32 {
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 42, 10 + id as u8));
+        let cfg = cluster_core::ClusterBootConfig {
+            cluster_name: String::from("rpo-zero-sim"),
+            node_id: Some(id),
+            az: format!("az-{id}"),
+            num_tablets: 12,
+            initial_voters: voters.clone(),
+            quarantine_grace: Duration::from_millis(800),
+            s3_checkpoint_interval: Duration::from_secs(60),
+            s3_snapshot_retention: 2,
+            s3_endpoint: String::from("http://127.0.0.1:9000"),
+            s3_bucket: String::from("rpo-bkt"),
+            admin: glommio_cluster_inspect::AdminConfig::dedicated(9644, "/_glommio"),
+            seeds: seeds.clone(),
+            ..Default::default()
+        };
+        sim.add_node_with_config(cfg, ip, 1);
+    }
+    let lid = wait_for_leader(&mut sim, 150, "rpo0-init-leader");
+    wait_all_hydrated(&mut sim, 100, "rpo0-init-hydrate");
+
+    let mut kv_hist = LinearizabilityHistory::new();
+    let mut set_hist = SetHistory::new();
+
+    // 2. Write 12 keys (including keys containing '=' and binary bytes!), a
+    //    DELETE, and a Set-Append WITHOUT triggering any S3 checkpoint!
+    let special_keys = [
+        "k=with=equals",
+        "rpo-k01",
+        "rpo-k02",
+        "rpo-k03",
+        "rpo-k04",
+        "rpo-k05",
+        "rpo-k06",
+        "rpo-k07",
+        "rpo-k08",
+        "rpo-k09",
+        "rpo-k10",
+        "rpo-deleted",
+    ];
+    for (i, k) in special_keys.iter().enumerate() {
+        let val = format!("wal-only-val-{i}=payload");
+        let out = exec_put(&mut sim, &mut kv_hist, lid, k, val.as_bytes());
+        assert_eq!(out, KvOutcome::PutOk, "put failed for {k}");
+    }
+    let del_r = sim.http(lid, "DELETE", "/kv/rpo-deleted", &[]);
+    assert_eq!(del_r.status, "200 OK");
+    for e in ["e1", "e2", "e3", "e4"] {
+        assert_eq!(
+            exec_append(&mut sim, &mut set_hist, lid, "rpo-set", e),
+            SetOutcome::AppendOk
+        );
+    }
+    assert_eq!(
+        sim.s3_object_count(),
+        0,
+        "S3 must have ZERO snapshots before crash so recovery proves pure tablet.wal RPO=0"
+    );
+
+    // Append torn-tail power-loss garbage to every node's tablet.wal, then hard-kill ALL 3 nodes!
+    for id in 1..=3 {
+        sim.corrupt_tablet_wal_tail(id, &[0xDE, 0xAD, 0xBE, 0xEF, 0x42, 0x99]);
+        sim.crash_node(id);
+    }
+    for id in 1..=3 {
+        assert!(sim.restart_node(id, true));
+    }
+    let lid2 = wait_for_leader(&mut sim, 180, "rpo0-post-kill-all-leader");
+    wait_all_hydrated(&mut sim, 120, "rpo0-post-kill-all-hydrate");
+
+    // Verify 100% of pre-crash uncheckpointed writes survived via tablet.wal replay!
+    for (i, k) in special_keys.iter().enumerate() {
+        if *k == "rpo-deleted" {
+            let r = sim.http(lid2, "GET", "/kv/rpo-deleted", &[]);
+            assert_eq!(r.status, "404 Not Found", "deleted key must stay deleted after WAL replay");
+            continue;
+        }
+        let expected = format!("wal-only-val-{i}=payload").into_bytes();
+        let got = exec_get(&mut sim, &mut kv_hist, lid2, k);
+        assert_eq!(
+            got,
+            KvOutcome::GetOk(Some(expected)),
+            "key '{k}' MUST survive kill-all crash before S3 checkpoint via tablet.wal replay"
+        );
+    }
+    let set_got = exec_set_read(&mut sim, &mut set_hist, lid2, "rpo-set");
+    assert_eq!(
+        set_got,
+        SetOutcome::ReadOk(vec![
+            String::from("e1"),
+            String::from("e2"),
+            String::from("e3"),
+            String::from("e4"),
+        ])
+    );
+
+    // 3. Fail-closed LazyFS EIO: disk failure MUST return 503 AND NEVER poison RAM!
+    let eio_key = "eio-fail-closed-key";
+    let eio_tid = sim.engine(lid2).unwrap().control().tablet_table().tablet_for_key(eio_key).as_u32();
+    let eio_owner = sim.engine(lid2).unwrap().control().tablet_owner(eio_tid).unwrap().node.as_u32();
+    sim.set_disk_fail(eio_owner, true);
+    let eio_resp = sim.http(eio_owner, "PUT", "/kv/eio-fail-closed-key", b"MUST_NOT_COMMIT");
+    assert_eq!(
+        eio_resp.status, "503 Service Unavailable",
+        "WAL disk EIO MUST fail closed with 503, never 200 OK"
+    );
+    let dirty_probe = sim.http(eio_owner, "GET", "/kv/eio-fail-closed-key", &[]);
+    assert_eq!(
+        dirty_probe.status, "404 Not Found",
+        "failed WAL write MUST NOT mutate in-memory TabletStore (zero dirty reads)"
+    );
+    sim.set_disk_fail(eio_owner, false);
+    assert_eq!(
+        exec_put(&mut sim, &mut kv_hist, eio_owner, eio_key, b"after-disk-heal"),
+        KvOutcome::PutOk
+    );
+    assert_eq!(
+        exec_get(&mut sim, &mut kv_hist, lid2, eio_key),
+        KvOutcome::GetOk(Some(b"after-disk-heal".to_vec()))
+    );
+
+    // 4. Stale epoch-1 WAL MUST NOT resurrect after epoch-2 failover & epoch-3 return!
+    let stale_key = "stale-epoch-guard";
+    let stale_tid = sim
+        .engine(lid2)
+        .unwrap()
+        .control()
+        .tablet_table()
+        .tablet_for_key(stale_key)
+        .as_u32();
+    let stale_owner = sim
+        .engine(lid2)
+        .unwrap()
+        .control()
+        .tablet_owner(stale_tid)
+        .unwrap()
+        .node
+        .as_u32();
+    // Write v1 to stale_owner's local WAL ONLY (no S3 checkpoint!).
+    assert_eq!(
+        exec_put(&mut sim, &mut kv_hist, stale_owner, stale_key, b"epoch1-stale"),
+        KvOutcome::PutOk
+    );
+    // Crash stale_owner long enough for majority to quarantine it and move tablet to epoch+1!
+    sim.crash_node(stale_owner);
+    let survivor = (1..=3u32).find(|&n| n != stale_owner).unwrap();
+    for _ in 0..160 {
+        step_checked(&mut sim, 1, 25, "rpo0-stale-failover");
+        if sim.engine(survivor).and_then(|e| e.control().tablet_owner(stale_tid)).is_some_and(|o| o.node.as_u32() != stale_owner)
+            && !sim.engine(survivor).unwrap().is_tablet_hydrating(stale_tid)
+        {
+            break;
+        }
+    }
+    wait_all_hydrated(&mut sim, 100, "rpo0-stale-hydrated");
+    // Write authoritative v2 with ?durable=s3 on the new epoch owner!
+    let dur_v2 = sim.http(
+        survivor,
+        "PUT",
+        "/kv/stale-epoch-guard?durable=s3",
+        b"epoch2-authoritative",
+    );
+    assert_eq!(dur_v2.status, "200 OK");
+    // Restart old owner (which still has epoch-1 WAL on disk!) and let cluster settle.
+    assert!(sim.restart_node(stale_owner, true));
+    wait_all_hydrated(&mut sim, 160, "rpo0-stale-rejoined");
+    let check_stale = sim.http(stale_owner, "GET", "/kv/stale-epoch-guard", &[]);
+    assert_eq!(check_stale.status, "200 OK");
+    assert_eq!(
+        check_stale.body, b"epoch2-authoritative",
+        "stale epoch-1 local WAL MUST NEVER resurrect over epoch-2 S3 state!"
+    );
+
+    // 5. Synchronous `?durable=s3` fails closed on S3 503 AND survives TOTAL NODE + DISK LOSS!
+    let dur_key = "durable-s3-total-loss";
+    let dur_tid = sim
+        .engine(survivor)
+        .unwrap()
+        .control()
+        .tablet_table()
+        .tablet_for_key(dur_key)
+        .as_u32();
+    let dur_owner = sim
+        .engine(survivor)
+        .unwrap()
+        .control()
+        .tablet_owner(dur_tid)
+        .unwrap()
+        .node
+        .as_u32();
+
+    // 5a. S3 503 fails closed with ZERO dirty read!
+    sim.faults_mut().s3_put_fail_pct = 100;
+    let failed_s3 = sim.http(
+        dur_owner,
+        "PUT",
+        "/kv/durable-s3-total-loss?durable=s3",
+        b"MUST_NOT_COMMIT_S3",
+    );
+    assert_eq!(
+        failed_s3.status, "503 Service Unavailable",
+        "?durable=s3 MUST fail closed when S3 PUT fails"
+    );
+    assert_eq!(
+        sim.http(dur_owner, "GET", "/kv/durable-s3-total-loss", &[]).status,
+        "404 Not Found",
+        "failed ?durable=s3 MUST NOT pollute RAM"
+    );
+
+    // 5b. Heal S3, write ?durable=s3, then PERMANENTLY DESTROY the owner node AND its WAL disk!
+    sim.faults_mut().s3_put_fail_pct = 0;
+    let ok_s3 = sim.http(
+        dur_owner,
+        "PUT",
+        "/kv/durable-s3-total-loss?durable=s3",
+        b"survived-nvme-destruction",
+    );
+    assert_eq!(ok_s3.status, "200 OK", "?durable=s3 must succeed once S3 heals");
+    sim.kill_and_wipe_node(dur_owner);
+    let survivor2 = (1..=3u32).find(|&n| n != dur_owner).unwrap();
+    for _ in 0..180 {
+        step_checked(&mut sim, 1, 25, "rpo0-wipe-failover");
+        if let Some(eng) = sim.engine(survivor2)
+            && eng.control().tablet_owner(dur_tid).is_some_and(|o| o.node.as_u32() != dur_owner)
+            && !eng.is_tablet_hydrating(dur_tid)
+        {
+            break;
+        }
+    }
+    wait_all_hydrated(&mut sim, 120, "rpo0-wipe-hydrated");
+    let after_wipe = sim.http(survivor2, "GET", "/kv/durable-s3-total-loss", &[]);
+    assert_eq!(after_wipe.status, "200 OK");
+    assert_eq!(
+        after_wipe.body, b"survived-nvme-destruction",
+        "?durable=s3 write MUST achieve RPO=0 across total node + NVMe disk destruction!"
+    );
+
+    // 6. Bounded S3 Snapshot GC (`s3_snapshot_retention = 2`) & WAL Compaction:
+    let gc_key = "gc-bounded-key";
+    let gc_tid = sim
+        .engine(survivor2)
+        .unwrap()
+        .control()
+        .tablet_table()
+        .tablet_for_key(gc_key)
+        .as_u32();
+    let gc_owner = sim
+        .engine(survivor2)
+        .unwrap()
+        .control()
+        .tablet_owner(gc_tid)
+        .unwrap()
+        .node
+        .as_u32();
+    let gc_prefix = tablet_snapshot_prefix("rpo-zero-sim", gc_tid);
+    for step_idx in 0..16u32 {
+        let payload = format!("gc-val-{step_idx:03}-{}", "x".repeat(256));
+        let r = sim.http(
+            gc_owner,
+            "PUT",
+            "/kv/gc-bounded-key?durable=s3",
+            payload.as_bytes(),
+        );
+        assert_eq!(r.status, "200 OK");
+    }
+    let retained_objs = sim.s3_list_prefix(&gc_prefix);
+    assert!(
+        retained_objs.len() <= 2 && !retained_objs.is_empty(),
+        "S3 snapshot GC with retention=2 must bound objects per tablet to <= 2, got {}",
+        retained_objs.len()
+    );
+    assert!(
+        sim.tablet_wal_bytes(gc_owner) < 4096,
+        "compacted tablet.wal should stay compact after durable S3 checkpoints, got {} bytes",
+        sim.tablet_wal_bytes(gc_owner)
+    );
+
+    // 7. LocalWalStore unit check: crash-atomic compaction + orphaned .tmp cleanup + fail-closed header.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "cluster-core-wal-compact-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(tmp_dir.join("tablet.wal.tmp"), b"orphaned-tmp").unwrap();
+    {
+        let (mut wal, rec) = LocalWalStore::open_with_tablet_wal(&tmp_dir).unwrap();
+        assert!(!tmp_dir.join("tablet.wal.tmp").exists());
+        assert!(rec.tablet_records.is_empty());
+        for lsn in 1..=80u64 {
+            let p = KvPartition::encode_wal_put(&format!("k-{lsn}"), b"payload-bytes-1234567890");
+            wal.append_tablet(3, 1, lsn, &p, lsn * 1_000).unwrap();
+        }
+        let before_len = wal.tablet_wal_len().unwrap();
+        // Checkpoint through lsn=75 -> compaction must prune 1..=75 and retain 76..=80!
+        assert!(wal.record_tablet_checkpoint(3, 1, 75).unwrap());
+        let after_len = wal.tablet_wal_len().unwrap();
+        assert!(
+            after_len < before_len / 4,
+            "WAL compaction must shrink file dramatically ({before_len} -> {after_len})"
+        );
+    }
+    {
+        let (_wal, rec) = LocalWalStore::open_with_tablet_wal(&tmp_dir).unwrap();
+        let lsns: Vec<u64> = rec.tablet_records.iter().map(|r| r.lsn).collect();
+        assert_eq!(lsns, vec![76, 77, 78, 79, 80]);
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 8. Hostile 20,000-input fuzz on KvPartition::apply_wal_record, decode_tablet_wal_body,
+    //    and select_obsolete_snapshot_keys (zero panics & never deletes >= confirmed_key!).
+    let mut fuzz_rng = 0xD00D_F00D_7C01u64;
+    let mut kv = KvPartition::default();
+    for _ in 0..20_000 {
+        let len = (xorshift(&mut fuzz_rng) as usize) % 96;
+        let mut buf = Vec::with_capacity(len);
+        for _ in 0..len {
+            buf.push((xorshift(&mut fuzz_rng) & 0xFF) as u8);
+        }
+        let _ = kv.apply_wal_record(&buf);
+        let _ = decode_tablet_wal_body(&buf);
+    }
+    let sample_keys = vec![
+        String::from("p/epoch-00000001-lsn-00000001.snap"),
+        String::from("p/epoch-00000001-lsn-00000002.snap"),
+        String::from("p/epoch-00000001-lsn-00000003.snap"),
+        String::from("p/epoch-00000001-lsn-00000004.snap"),
+        String::from("p/epoch-00000002-lsn-00000001.snap"),
+    ];
+    let confirmed = "p/epoch-00000001-lsn-00000004.snap";
+    let obsolete = select_obsolete_snapshot_keys(sample_keys, confirmed, 2);
+    assert_eq!(
+        obsolete,
+        vec![
+            String::from("p/epoch-00000001-lsn-00000001.snap"),
+            String::from("p/epoch-00000001-lsn-00000002.snap"),
+        ],
+        "must preserve confirmed_key, 1 predecessor, AND higher epoch-2 key"
+    );
+
+    kv_hist.check().expect("RPO=0 KV history must linearize");
+    set_hist.check().expect("RPO=0 Set history must be monotonic");
 }

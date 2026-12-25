@@ -123,6 +123,35 @@ pub fn encode_forwarded_request_head(
 pub enum AppOutcome {
     /// Reply directly from this node.
     Respond(AppResponse),
+    /// Reply ONLY after the emitted [`ClusterAction::PersistTabletWal`] (or
+    /// [`ShardEffect::PersistTabletWal`]) succeeds durably on disk/NVMe, then
+    /// commit the staged mutation via `commit_staged_write`. On WAL error, the
+    /// host MUST abort the staged write and return `503 Service Unavailable`.
+    PersistThenRespond {
+        /// Owning virtual tablet ID.
+        tablet_id: u32,
+        /// Committed ownership epoch at which this write was staged.
+        epoch: u64,
+        /// Staged monotonic tablet LSN.
+        lsn: u64,
+        /// Success response to send once WAL persistence and commit succeed.
+        response: AppResponse,
+    },
+    /// Defer the HTTP connection asynchronously until the emitted synchronous
+    /// `?durable=s3` S3 snapshot PUT and local WAL write succeed (`RPO = 0`
+    /// across whole-node disk loss), without stalling Raft/SWIM heartbeats.
+    DeferDurableS3 {
+        /// Unique correlation ID matching [`ClusterAction::CompleteDurableS3Write`].
+        durable_write_id: u64,
+        /// Owning virtual tablet ID.
+        tablet_id: u32,
+        /// Committed ownership epoch at which this write was staged.
+        epoch: u64,
+        /// Staged monotonic tablet LSN.
+        lsn: u64,
+        /// Success response to send once S3 + local WAL commit succeed.
+        response: AppResponse,
+    },
     /// Transparently forward the HTTP request to the tablet's owning node.
     Forward {
         /// Owning cluster node ID.
@@ -219,6 +248,10 @@ impl<P: PartitionState> PartitionHandle<'_, P> {
 
     /// Mutates this tablet's [`PartitionState`], bumps its monotonic `lsn`,
     /// marks it dirty for checkpointing, and optionally emits a durable WAL frame.
+    ///
+    /// Prefer [`Self::stage_wal_write`] / [`Self::stage_durable_s3_write`] for
+    /// user-facing HTTP writes so failed disk/S3 persistence never mutates RAM
+    /// or acknowledges `200 OK` fail-open.
     pub fn mutate<R>(&mut self, wal_payload: Option<Vec<u8>>, f: impl FnOnce(&mut P) -> R) -> (u64, R) {
         match &mut self.backend {
             PartitionBackend::Engine { engine, actions } => {
@@ -226,6 +259,7 @@ impl<P: PartitionState> PartitionHandle<'_, P> {
                 if let Some(payload) = wal_payload {
                     actions.push(ClusterAction::PersistTabletWal {
                         tablet_id: self.tablet_id,
+                        epoch: self.epoch,
                         lsn,
                         payload,
                     });
@@ -241,6 +275,7 @@ impl<P: PartitionState> PartitionHandle<'_, P> {
                 if let Some(payload) = wal_payload {
                     effects.push(ShardEffect::PersistTabletWal {
                         tablet_id: self.tablet_id,
+                        epoch: self.epoch,
                         lsn,
                         payload,
                     });
@@ -252,6 +287,81 @@ impl<P: PartitionState> PartitionHandle<'_, P> {
                     item_count,
                 });
                 (lsn, res)
+            }
+        }
+    }
+
+    /// Stages a fail-closed WAL mutation without mutating in-memory
+    /// [`PartitionState`] yet, emitting [`ClusterAction::PersistTabletWal`] /
+    /// [`ShardEffect::PersistTabletWal`].
+    ///
+    /// Pair with [`AppOutcome::PersistThenRespond`] so the host commits the
+    /// mutation into RAM and returns `200 OK` ONLY after durable WAL sync
+    /// succeeds (or aborts cleanly with `503` on disk `EIO`).
+    pub fn stage_wal_write(&mut self, wal_payload: Vec<u8>) -> Result<u64, &'static str> {
+        match &mut self.backend {
+            PartitionBackend::Engine { engine, actions } => {
+                let lsn = engine.stage_wal_write(self.tablet_id, self.epoch, wal_payload.clone())?;
+                actions.push(ClusterAction::PersistTabletWal {
+                    tablet_id: self.tablet_id,
+                    epoch: self.epoch,
+                    lsn,
+                    payload: wal_payload,
+                });
+                Ok(lsn)
+            }
+            PartitionBackend::Shard { shard, effects } => {
+                let lsn = shard.stage_wal_write(self.tablet_id, self.epoch, wal_payload.clone())?;
+                effects.push(ShardEffect::PersistTabletWal {
+                    tablet_id: self.tablet_id,
+                    epoch: self.epoch,
+                    lsn,
+                    payload: wal_payload,
+                });
+                Ok(lsn)
+            }
+        }
+    }
+
+    /// Stages a synchronous `?durable=s3` write-through mutation without
+    /// mutating in-memory [`PartitionState`] yet, encoding a candidate CRC32C
+    /// snapshot and emitting an S3 PUT job.
+    ///
+    /// Returns `(durable_write_id, lsn)`. Pair with [`AppOutcome::DeferDurableS3`].
+    pub fn stage_durable_s3_write(
+        &mut self,
+        wal_payload: Vec<u8>,
+    ) -> Result<(u64, u64), &'static str> {
+        match &mut self.backend {
+            PartitionBackend::Engine { engine, actions } => {
+                let (durable_write_id, lsn, key, bytes) =
+                    engine.stage_durable_s3_write(self.tablet_id, self.epoch, wal_payload)?;
+                actions.push(ClusterAction::S3PutTabletSnapshot {
+                    tablet_id: self.tablet_id,
+                    epoch: self.epoch,
+                    lsn,
+                    key,
+                    bytes,
+                    for_drain_epoch: None,
+                });
+                Ok((durable_write_id, lsn))
+            }
+            PartitionBackend::Shard { shard, effects } => {
+                let (durable_write_id, lsn, key, bytes) = shard.stage_durable_s3_write(
+                    self.tablet_id,
+                    self.epoch,
+                    wal_payload.clone(),
+                )?;
+                effects.push(ShardEffect::DurableS3Put {
+                    durable_write_id,
+                    tablet_id: self.tablet_id,
+                    epoch: self.epoch,
+                    lsn,
+                    key,
+                    bytes,
+                    wal_payload,
+                });
+                Ok((durable_write_id, lsn))
             }
         }
     }
@@ -503,6 +613,16 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
                 engine.control().tablet_table().num_tablets() as u32
             }
             AppContextBackend::Shard { shard, .. } => shard.topology().table.num_tablets() as u32,
+        }
+    }
+
+    /// Returns `true` if S3 checkpointing and synchronous `?durable=s3` are enabled.
+    #[inline]
+    #[must_use]
+    pub fn s3_enabled(&self) -> bool {
+        match &self.backend {
+            AppContextBackend::Engine { engine, .. } => engine.config().s3_enabled(),
+            AppContextBackend::Shard { shard, .. } => shard.topology().s3_enabled,
         }
     }
 
@@ -939,9 +1059,17 @@ fn query_param<'a>(raw_path: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-/// Built-in partitioned key-value [`PartitionedApp`] (`GET /`, `GET/PUT /kv/<key>`,
-/// atomic CAS `PUT /kv/<key>?cas=<expected>`, set-append `POST /append/<key>`,
-/// `POST /checkpoint`) with transparent cross-node forwarding.
+fn parse_durable_s3(raw_path: &str) -> Result<bool, &'static str> {
+    match query_param(raw_path, "durable") {
+        None | Some("local") => Ok(false),
+        Some("s3") => Ok(true),
+        Some(_) => Err("invalid durable mode (expected 'local' or 's3')"),
+    }
+}
+
+/// Built-in partitioned key-value [`PartitionedApp`] (`GET /`, `GET/PUT/DELETE /kv/<key>`,
+/// atomic CAS `PUT /kv/<key>?cas=<expected>`, synchronous S3 write-through `?durable=s3`,
+/// set-append `POST /append/<key>`, `POST /checkpoint`) with transparent cross-node forwarding.
 #[derive(Clone, Debug, Default)]
 pub struct KvApp;
 
@@ -1066,9 +1194,13 @@ impl PartitionedApp for KvApp {
                     owner_http_addr,
                 ),
                 KeyRoute::Local(mut part) => {
+                    let durable_s3 = match parse_durable_s3(req.raw_path) {
+                        Ok(v) => v,
+                        Err(msg) => return AppOutcome::Respond(AppResponse::bad_request(msg)),
+                    };
                     let tid = part.tablet_id();
                     let epoch = part.epoch();
-                    let mut next_val = match part.state().and_then(|kv| kv.get(key)) {
+                    let next_val = match part.state().and_then(|kv| kv.get(key)) {
                         Some(prev) if !prev.is_empty() => {
                             let mut v = Vec::with_capacity(prev.len() + 1 + req.body.len());
                             v.extend_from_slice(prev);
@@ -1079,13 +1211,7 @@ impl PartitionedApp for KvApp {
                         _ => req.body.to_vec(),
                     };
                     let count = next_val.iter().filter(|&&b| b == b',').count() + 1;
-                    let mut wal_payload = Vec::with_capacity(key.len() + 1 + next_val.len());
-                    wal_payload.extend_from_slice(key.as_bytes());
-                    wal_payload.push(b'=');
-                    wal_payload.extend_from_slice(&next_val);
-                    let (lsn, ()) = part.mutate(Some(wal_payload), |kv| {
-                        kv.put(String::from(key), core::mem::take(&mut next_val));
-                    });
+                    let wal_payload = KvPartition::encode_wal_put(key, &next_val);
                     #[derive(Serialize)]
                     struct AppendResp {
                         ok: bool,
@@ -1095,16 +1221,56 @@ impl PartitionedApp for KvApp {
                         epoch: u64,
                         lsn: u64,
                     }
-                    let body = serde_json::to_vec(&AppendResp {
-                        ok: true,
-                        count,
-                        node: node_id,
-                        tablet: tid,
-                        epoch,
-                        lsn,
-                    })
-                    .unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
-                    AppOutcome::Respond(AppResponse::ok_json(body))
+                    if durable_s3 {
+                        match part.stage_durable_s3_write(wal_payload) {
+                            Ok((durable_write_id, lsn)) => {
+                                let body = serde_json::to_vec(&AppendResp {
+                                    ok: true,
+                                    count,
+                                    node: node_id,
+                                    tablet: tid,
+                                    epoch,
+                                    lsn,
+                                })
+                                .unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
+                                AppOutcome::DeferDurableS3 {
+                                    durable_write_id,
+                                    tablet_id: tid,
+                                    epoch,
+                                    lsn,
+                                    response: AppResponse::ok_json(body),
+                                }
+                            }
+                            Err(err) => AppOutcome::Respond(AppResponse::error_json(
+                                "503 Service Unavailable",
+                                err,
+                            )),
+                        }
+                    } else {
+                        match part.stage_wal_write(wal_payload) {
+                            Ok(lsn) => {
+                                let body = serde_json::to_vec(&AppendResp {
+                                    ok: true,
+                                    count,
+                                    node: node_id,
+                                    tablet: tid,
+                                    epoch,
+                                    lsn,
+                                })
+                                .unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
+                                AppOutcome::PersistThenRespond {
+                                    tablet_id: tid,
+                                    epoch,
+                                    lsn,
+                                    response: AppResponse::ok_json(body),
+                                }
+                            }
+                            Err(err) => AppOutcome::Respond(AppResponse::error_json(
+                                "503 Service Unavailable",
+                                err,
+                            )),
+                        }
+                    }
                 }
             };
         }
@@ -1185,6 +1351,12 @@ impl PartitionedApp for KvApp {
                             }
                         },
                         "PUT" | "POST" => {
+                            let durable_s3 = match parse_durable_s3(req.raw_path) {
+                                Ok(v) => v,
+                                Err(msg) => {
+                                    return AppOutcome::Respond(AppResponse::bad_request(msg));
+                                }
+                            };
                             if let Some(expected_param) = query_param(req.raw_path, "cas") {
                                 let expected: Option<&[u8]> = if expected_param == "__absent__" {
                                     None
@@ -1217,13 +1389,7 @@ impl PartitionedApp for KvApp {
                                     ));
                                 }
                             }
-                            let mut wal_payload = Vec::with_capacity(key.len() + 1 + req.body.len());
-                            wal_payload.extend_from_slice(key.as_bytes());
-                            wal_payload.push(b'=');
-                            wal_payload.extend_from_slice(req.body);
-                            let (lsn, ()) = part.mutate(Some(wal_payload), |kv| {
-                                kv.put(String::from(key), req.body.to_vec());
-                            });
+                            let wal_payload = KvPartition::encode_wal_put(key, req.body);
                             #[derive(Serialize)]
                             struct PutResp {
                                 ok: bool,
@@ -1232,15 +1398,123 @@ impl PartitionedApp for KvApp {
                                 epoch: u64,
                                 lsn: u64,
                             }
-                            let body = serde_json::to_vec(&PutResp {
-                                ok: true,
-                                node: node_id,
-                                tablet: tid,
-                                epoch,
-                                lsn,
-                            })
-                            .unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
-                            AppOutcome::Respond(AppResponse::ok_json(body))
+                            if durable_s3 {
+                                match part.stage_durable_s3_write(wal_payload) {
+                                    Ok((durable_write_id, lsn)) => {
+                                        let body = serde_json::to_vec(&PutResp {
+                                            ok: true,
+                                            node: node_id,
+                                            tablet: tid,
+                                            epoch,
+                                            lsn,
+                                        })
+                                        .unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
+                                        AppOutcome::DeferDurableS3 {
+                                            durable_write_id,
+                                            tablet_id: tid,
+                                            epoch,
+                                            lsn,
+                                            response: AppResponse::ok_json(body),
+                                        }
+                                    }
+                                    Err(err) => AppOutcome::Respond(AppResponse::error_json(
+                                        "503 Service Unavailable",
+                                        err,
+                                    )),
+                                }
+                            } else {
+                                match part.stage_wal_write(wal_payload) {
+                                    Ok(lsn) => {
+                                        let body = serde_json::to_vec(&PutResp {
+                                            ok: true,
+                                            node: node_id,
+                                            tablet: tid,
+                                            epoch,
+                                            lsn,
+                                        })
+                                        .unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
+                                        AppOutcome::PersistThenRespond {
+                                            tablet_id: tid,
+                                            epoch,
+                                            lsn,
+                                            response: AppResponse::ok_json(body),
+                                        }
+                                    }
+                                    Err(err) => AppOutcome::Respond(AppResponse::error_json(
+                                        "503 Service Unavailable",
+                                        err,
+                                    )),
+                                }
+                            }
+                        }
+                        "DELETE" => {
+                            let durable_s3 = match parse_durable_s3(req.raw_path) {
+                                Ok(v) => v,
+                                Err(msg) => {
+                                    return AppOutcome::Respond(AppResponse::bad_request(msg));
+                                }
+                            };
+                            let wal_payload = KvPartition::encode_wal_remove(key);
+                            #[derive(Serialize)]
+                            struct DelResp {
+                                ok: bool,
+                                deleted: bool,
+                                node: u32,
+                                tablet: u32,
+                                epoch: u64,
+                                lsn: u64,
+                            }
+                            let existed = part.state().and_then(|kv| kv.get(key)).is_some();
+                            if durable_s3 {
+                                match part.stage_durable_s3_write(wal_payload) {
+                                    Ok((durable_write_id, lsn)) => {
+                                        let body = serde_json::to_vec(&DelResp {
+                                            ok: true,
+                                            deleted: existed,
+                                            node: node_id,
+                                            tablet: tid,
+                                            epoch,
+                                            lsn,
+                                        })
+                                        .unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
+                                        AppOutcome::DeferDurableS3 {
+                                            durable_write_id,
+                                            tablet_id: tid,
+                                            epoch,
+                                            lsn,
+                                            response: AppResponse::ok_json(body),
+                                        }
+                                    }
+                                    Err(err) => AppOutcome::Respond(AppResponse::error_json(
+                                        "503 Service Unavailable",
+                                        err,
+                                    )),
+                                }
+                            } else {
+                                match part.stage_wal_write(wal_payload) {
+                                    Ok(lsn) => {
+                                        let body = serde_json::to_vec(&DelResp {
+                                            ok: true,
+                                            deleted: existed,
+                                            node: node_id,
+                                            tablet: tid,
+                                            epoch,
+                                            lsn,
+                                        })
+                                        .unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
+                                        AppOutcome::PersistThenRespond {
+                                            tablet_id: tid,
+                                            epoch,
+                                            lsn,
+                                            response: AppResponse::ok_json(body),
+                                        }
+                                    }
+                                    Err(err) => AppOutcome::Respond(AppResponse::error_json(
+                                        "503 Service Unavailable",
+                                        err,
+                                    )),
+                                }
+                            }
                         }
                         _ => AppOutcome::Respond(AppResponse::method_not_allowed()),
                     };

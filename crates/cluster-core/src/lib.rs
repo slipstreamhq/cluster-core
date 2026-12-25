@@ -40,14 +40,15 @@ pub use crate::{
     discovery::{
         BootTransportMode, BootstrapStepOutcome, ClusterBootConfig, DEFAULT_APP_PORT,
         DEFAULT_MEMBERSHIP_TTL, DEFAULT_MUX_PORT, DEFAULT_NUM_TABLETS, DEFAULT_RAFT_PORT,
-        DEFAULT_SEED_DISCOVERY_INTERVAL, DEFAULT_SWIM_PORT, DiscoveryError, DiscoveryObject,
-        DiscoveryObjectStore, DiscoveryStoreError, MAX_DISCOVERED_SEEDS, MAX_TLS_MATERIAL_BYTES,
-        MembershipManifestEntry, S3DiscoveryConfig, S3DiscoveryOrchestrator, SeedDirectory,
-        SeedDiscovery, SeedPeer, SharedSeedDiscovery, StaticSeedDiscovery, TlsBootMaterial,
-        bootstrap_lock_key, decode_base64_bounded, decode_bootstrap_record,
-        decode_membership_entry, encode_bootstrap_record, encode_membership_entry,
-        filter_live_seed_peers, hydrate_latest_snapshot, membership_object_key, membership_prefix,
-        parse_seed_peer, resolve_advertise_addr, select_bootstrap_voters,
+        DEFAULT_S3_SNAPSHOT_RETENTION, DEFAULT_SEED_DISCOVERY_INTERVAL, DEFAULT_SWIM_PORT,
+        DiscoveryError, DiscoveryObject, DiscoveryObjectStore, DiscoveryStoreError,
+        MAX_DISCOVERED_SEEDS, MAX_TLS_MATERIAL_BYTES, MembershipManifestEntry, S3DiscoveryConfig,
+        S3DiscoveryOrchestrator, SeedDirectory, SeedDiscovery, SeedPeer, SharedSeedDiscovery,
+        StaticSeedDiscovery, TlsBootMaterial, bootstrap_lock_key, decode_base64_bounded,
+        decode_bootstrap_record, decode_membership_entry, encode_bootstrap_record,
+        encode_membership_entry, filter_live_seed_peers, gc_obsolete_snapshots,
+        hydrate_latest_snapshot, membership_object_key, membership_prefix, parse_seed_peer,
+        resolve_advertise_addr, select_bootstrap_voters, select_obsolete_snapshot_keys,
     },
     handoff::{
         HandoffArtifact, HandoffSource, InMemoryRaftPersistence, PersistenceError,
@@ -81,15 +82,16 @@ pub use glommio_cluster_inspect;
 #[cfg(feature = "partitioned")]
 pub use crate::partitioned::{
     AppContext, AppHttpResponse, AppOutcome, AppRequest, AppResponse, ClusterAction, ClusterEngine,
-    ClusterSafetyViolation, KeyRoute, KvApp, KvOp, KvOpKind, KvOutcome, KvPartition,
+    ClusterSafetyViolation, DurableS3Completion, KeyRoute, KvApp, KvOp, KvOpKind, KvOutcome, KvPartition,
     LinearizabilityError, LinearizabilityHistory, LocalShardEngine, MetalApp, PartitionHandle,
     PartitionState, PartitionedApp, RemoteShardTabletMeta, SetHistory, SetOp, SetOpKind,
     SetOutcome, ShardEffect, ShardTopologySnapshot, SimAppCluster, SimFaultConfig, TabletData,
-    TabletStore, encode_forwarded_request_head, http_status_line, parse_snapshot_key_epoch,
-    tablet_snapshot_key, tablet_snapshot_prefix,
+    TabletStore, TabletWalRecord, decode_tablet_wal_body, encode_forwarded_request_head,
+    encode_tablet_wal_body, http_status_line, parse_snapshot_key_epoch, tablet_snapshot_key,
+    tablet_snapshot_prefix,
 };
 #[cfg(all(feature = "std", feature = "partitioned"))]
-pub use crate::partitioned::LocalWalStore;
+pub use crate::partitioned::{LocalWalStore, RecoveredLocalWal};
 #[cfg(feature = "quic")]
 pub use crate::quic_mux::{ClusterQuicConfig, QuicMuxEngine, default_quic_transport_config};
 #[cfg(feature = "tls")]

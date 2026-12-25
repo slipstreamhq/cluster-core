@@ -16,13 +16,13 @@ pub mod sim;
 pub mod tablet_store;
 
 #[cfg(feature = "std")]
-pub use self::host_wal::LocalWalStore;
+pub use self::host_wal::{LocalWalStore, RecoveredLocalWal};
 pub use self::{
     app::{
         AppContext, AppOutcome, AppRequest, AppResponse, KeyRoute, KvApp, MetalApp,
         PartitionHandle, PartitionedApp, encode_forwarded_request_head, http_status_line,
     },
-    engine::{AppHttpResponse, ClusterAction, ClusterEngine},
+    engine::{AppHttpResponse, ClusterAction, ClusterEngine, DurableS3Completion},
     linearizability::{
         ClusterSafetyViolation, KvOp, KvOpKind, KvOutcome, LinearizabilityError,
         LinearizabilityHistory, SetHistory, SetOp, SetOpKind, SetOutcome,
@@ -30,7 +30,8 @@ pub use self::{
     shard::{LocalShardEngine, RemoteShardTabletMeta, ShardEffect, ShardTopologySnapshot},
     sim::{SimAppCluster, SimFaultConfig},
     tablet_store::{
-        KvPartition, PartitionState, TabletData, TabletStore, parse_snapshot_key_epoch,
+        KvPartition, PartitionState, TabletData, TabletStore, TabletWalRecord,
+        decode_tablet_wal_body, encode_tablet_wal_body, parse_snapshot_key_epoch,
         tablet_snapshot_key, tablet_snapshot_prefix,
     },
 };

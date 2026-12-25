@@ -25,10 +25,14 @@ pub mod quic;
 pub mod transport;
 
 use std::{
+    collections::BTreeMap,
     io,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -37,7 +41,8 @@ use cluster_core::{
     ClusterEngine, ControlChannel, DiscoveryObject, DiscoveryObjectStore, DiscoveryStoreError,
     InboundControl, LocalWalStore, NodeRuntimeInfo, PartitionedApp, PeerCapabilities,
     S3DiscoveryConfig, S3DiscoveryOrchestrator, SeedPeer, SharedPolicyHook, TransportCapabilities,
-    encode_forwarded_request_head, http_status_line, hydrate_latest_snapshot,
+    encode_forwarded_request_head, gc_obsolete_snapshots, http_status_line,
+    hydrate_latest_snapshot,
 };
 use glommio_cluster_inspect::{AdminConfig, AdminMode, NvmeInspect};
 use http1_core::{
@@ -346,10 +351,174 @@ enum S3Job {
         tablet_id: u32,
         prefix: String,
     },
+    GcSnapshots {
+        prefix: String,
+        confirmed_key: String,
+        retain_count: usize,
+    },
     BootstrapDiscovery {
         timeout: Duration,
         reply: oneshot::Sender<BootstrapDiscoveryResult>,
     },
+}
+
+#[derive(Default)]
+struct AtomicWalStats {
+    wal_frames: AtomicU64,
+    wal_bytes: AtomicU64,
+    last_fua_us: AtomicU64,
+    max_fua_us: AtomicU64,
+}
+
+impl AtomicWalStats {
+    fn update_from(&self, snap: NvmeInspect) {
+        self.wal_frames.store(snap.wal_frames, Ordering::Relaxed);
+        self.wal_bytes.store(snap.wal_bytes, Ordering::Relaxed);
+        self.last_fua_us.store(snap.last_fua_us, Ordering::Relaxed);
+        self.max_fua_us.store(snap.max_fua_us, Ordering::Relaxed);
+    }
+
+    fn inspect(&self) -> NvmeInspect {
+        NvmeInspect {
+            enabled: true,
+            wal_frames: self.wal_frames.load(Ordering::Relaxed),
+            wal_bytes: self.wal_bytes.load(Ordering::Relaxed),
+            last_fua_us: self.last_fua_us.load(Ordering::Relaxed),
+            max_fua_us: self.max_fua_us.load(Ordering::Relaxed),
+        }
+    }
+}
+
+enum WalCmd {
+    AppendRaft {
+        bytes: Vec<u8>,
+        now_ns: u64,
+        reply: oneshot::Sender<io::Result<()>>,
+    },
+    AppendTablet {
+        tablet_id: u32,
+        epoch: u64,
+        lsn: u64,
+        payload: Vec<u8>,
+        now_ns: u64,
+        reply: oneshot::Sender<io::Result<()>>,
+    },
+    CompactTablet {
+        tablet_id: u32,
+        epoch: u64,
+        checkpointed_lsn: u64,
+    },
+}
+
+/// Non-blocking FIFO `LocalWalStore` wrapper offloading all blocking filesystem
+/// writes, `sync_data()` barriers, and crash-atomic WAL compactions onto a
+/// dedicated `tokio::task::spawn_blocking` worker thread.
+struct AsyncTokioWal {
+    tx: mpsc::UnboundedSender<WalCmd>,
+    stats: Arc<AtomicWalStats>,
+}
+
+impl AsyncTokioWal {
+    fn spawn(mut store: LocalWalStore, tasks: &mut Vec<JoinHandle<()>>) -> Self {
+        let stats = Arc::new(AtomicWalStats::default());
+        stats.update_from(store.inspect());
+        let stats_bg = Arc::clone(&stats);
+        let (tx, mut rx) = mpsc::unbounded_channel::<WalCmd>();
+        tasks.push(tokio::task::spawn_blocking(move || {
+            while let Some(cmd) = rx.blocking_recv() {
+                match cmd {
+                    WalCmd::AppendRaft {
+                        bytes,
+                        now_ns,
+                        reply,
+                    } => {
+                        let res = store.append_raft(&bytes, now_ns);
+                        stats_bg.update_from(store.inspect());
+                        let _ = reply.send(res);
+                    }
+                    WalCmd::AppendTablet {
+                        tablet_id,
+                        epoch,
+                        lsn,
+                        payload,
+                        now_ns,
+                        reply,
+                    } => {
+                        let res = store.append_tablet(tablet_id, epoch, lsn, &payload, now_ns);
+                        stats_bg.update_from(store.inspect());
+                        let _ = reply.send(res);
+                    }
+                    WalCmd::CompactTablet {
+                        tablet_id,
+                        epoch,
+                        checkpointed_lsn,
+                    } => {
+                        let _ = store.record_tablet_checkpoint(tablet_id, epoch, checkpointed_lsn);
+                        stats_bg.update_from(store.inspect());
+                    }
+                }
+            }
+        }));
+        Self { tx, stats }
+    }
+
+    async fn append_raft(&self, bytes: Vec<u8>, now_ns: u64) -> io::Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(WalCmd::AppendRaft {
+                bytes,
+                now_ns,
+                reply: tx,
+            })
+            .map_err(|_| io::Error::other("wal worker closed"))?;
+        rx.await
+            .map_err(|_| io::Error::other("wal worker dropped"))?
+    }
+
+    async fn append_tablet(
+        &self,
+        tablet_id: u32,
+        epoch: u64,
+        lsn: u64,
+        payload: Vec<u8>,
+        now_ns: u64,
+    ) -> io::Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(WalCmd::AppendTablet {
+                tablet_id,
+                epoch,
+                lsn,
+                payload,
+                now_ns,
+                reply: tx,
+            })
+            .map_err(|_| io::Error::other("wal worker closed"))?;
+        rx.await
+            .map_err(|_| io::Error::other("wal worker dropped"))?
+    }
+
+    fn compact_tablet(&self, tablet_id: u32, epoch: u64, checkpointed_lsn: u64) {
+        let _ = self.tx.send(WalCmd::CompactTablet {
+            tablet_id,
+            epoch,
+            checkpointed_lsn,
+        });
+    }
+
+    fn inspect(&self) -> NvmeInspect {
+        self.stats.inspect()
+    }
+}
+
+struct PendingDurableReply {
+    reply: oneshot::Sender<AppOutcome>,
+    response: AppResponse,
+}
+
+struct ActionExecResult {
+    tablet_wal_ok: bool,
+    durable_completions: Vec<ClusterAction>,
 }
 
 /// Spawns a live Tokio-hosted cluster node running `app` over the Ops-selected
@@ -377,15 +546,25 @@ where
         .validate_raft_persistence(cfg.data_dir.is_some())
         .map_err(|v| io::Error::new(io::ErrorKind::PermissionDenied, v.to_string()))?;
 
-    // Open & validate WAL durability BEFORE binding sockets or spawning transport tasks,
-    // so corrupt WAL fail-closed errors never leak bound listeners or background tasks.
-    let (mut wal, recovered_raft) = match &cfg.data_dir {
+    // Open & validate WAL durability off the async reactor BEFORE binding sockets
+    // or spawning transport tasks, so corrupt WAL fail-closed errors never leak
+    // bound listeners or background tasks.
+    let (wal_store, recovered_wal) = match &cfg.data_dir {
         Some(dir) => {
-            let (w, rec) = LocalWalStore::open(dir)?;
-            (Some(w), rec)
+            let dir_owned = dir.clone();
+            let (w, rec) = tokio::task::spawn_blocking(move || {
+                LocalWalStore::open_with_tablet_wal(&dir_owned)
+            })
+            .await
+            .map_err(|e| io::Error::other(format!("wal open join: {e}")))??;
+            (Some(w), Some(rec))
         }
         None => (None, None),
     };
+    let recovered_raft = recovered_wal.as_ref().and_then(|r| r.raft_state.clone());
+    let recovered_tablet_records = recovered_wal
+        .map(|r| r.tablet_records)
+        .unwrap_or_default();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -437,6 +616,7 @@ where
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<CoordinatorEvent>();
     let mut tasks = transport.take_tasks();
+    let wal = wal_store.map(|store| AsyncTokioWal::spawn(store, &mut tasks));
     let transport = Arc::new(transport);
 
     // Optional S3 worker backed by `s3-tokio` (also drives dynamic S3 membership discovery).
@@ -517,6 +697,9 @@ where
         recovered_raft.as_deref(),
         0,
     );
+    if !recovered_tablet_records.is_empty() {
+        let _ = engine.load_recovered_tablet_wal(recovered_tablet_records);
+    }
     let node_id = engine.node_id();
 
     // Bridge inbound control transport frames into the coordinator channel.
@@ -586,6 +769,7 @@ where
         let mut app_requests = 0u64;
         let mut rx_packets = 0u64;
         let mut tx_packets = 0u64;
+        let mut pending_durable_s3: BTreeMap<u64, PendingDurableReply> = BTreeMap::new();
 
         loop {
             tokio::select! {
@@ -600,13 +784,21 @@ where
                     let now_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
                     let mut actions = engine.tick(now_ns);
                     actions.extend(engine.dispatch_app_tick(&mut app, now_ms, now_ns));
-                    execute_actions(
+                    let res = execute_actions(
                         actions,
                         &transport,
-                        &mut wal,
+                        &wal,
                         &s3_tx,
                         now_ns,
                         &mut tx_packets,
+                    )
+                    .await;
+                    finish_durable_s3_completions(
+                        res.durable_completions,
+                        &mut engine,
+                        &wal,
+                        &mut pending_durable_s3,
+                        now_ns,
                     )
                     .await;
                 }
@@ -653,16 +845,113 @@ where
                                 no_forward,
                             };
                             let (outcome, acts) = engine.dispatch_http(&mut app, &req, now_ns);
-                            execute_actions(
-                                acts,
-                                &transport,
-                                &mut wal,
-                                &s3_tx,
-                                now_ns,
-                                &mut tx_packets,
-                            )
-                            .await;
-                            let _ = reply.send(outcome);
+                            match outcome {
+                                AppOutcome::PersistThenRespond {
+                                    tablet_id,
+                                    epoch,
+                                    lsn,
+                                    response,
+                                } => {
+                                    let res = execute_actions(
+                                        acts,
+                                        &transport,
+                                        &wal,
+                                        &s3_tx,
+                                        now_ns,
+                                        &mut tx_packets,
+                                    )
+                                    .await;
+                                    if !res.tablet_wal_ok {
+                                        engine.abort_staged_write(tablet_id, lsn, false);
+                                        let _ = reply.send(AppOutcome::Respond(
+                                            AppResponse::error_json(
+                                                "503 Service Unavailable",
+                                                "wal_persist_failed",
+                                            ),
+                                        ));
+                                    } else {
+                                        let commit_ns = boot_instant
+                                            .elapsed()
+                                            .as_nanos()
+                                            .min(u128::from(u64::MAX))
+                                            as u64;
+                                        match engine.commit_staged_write(
+                                            tablet_id, epoch, lsn, commit_ns,
+                                        ) {
+                                            Ok(_) => {
+                                                let _ = reply.send(AppOutcome::Respond(response));
+                                            }
+                                            Err(err) => {
+                                                let _ = reply.send(AppOutcome::Respond(
+                                                    AppResponse::error_json(
+                                                        "503 Service Unavailable",
+                                                        err,
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                AppOutcome::DeferDurableS3 {
+                                    durable_write_id,
+                                    tablet_id,
+                                    lsn,
+                                    response,
+                                    ..
+                                } => {
+                                    if s3_tx.is_none() {
+                                        engine.abort_staged_write(tablet_id, lsn, false);
+                                        let _ = reply.send(AppOutcome::Respond(
+                                            AppResponse::error_json(
+                                                "503 Service Unavailable",
+                                                "s3_not_enabled",
+                                            ),
+                                        ));
+                                    } else {
+                                        pending_durable_s3.insert(
+                                            durable_write_id,
+                                            PendingDurableReply { reply, response },
+                                        );
+                                        let res = execute_actions(
+                                            acts,
+                                            &transport,
+                                            &wal,
+                                            &s3_tx,
+                                            now_ns,
+                                            &mut tx_packets,
+                                        )
+                                        .await;
+                                        finish_durable_s3_completions(
+                                            res.durable_completions,
+                                            &mut engine,
+                                            &wal,
+                                            &mut pending_durable_s3,
+                                            now_ns,
+                                        )
+                                        .await;
+                                    }
+                                }
+                                other => {
+                                    let res = execute_actions(
+                                        acts,
+                                        &transport,
+                                        &wal,
+                                        &s3_tx,
+                                        now_ns,
+                                        &mut tx_packets,
+                                    )
+                                    .await;
+                                    finish_durable_s3_completions(
+                                        res.durable_completions,
+                                        &mut engine,
+                                        &wal,
+                                        &mut pending_durable_s3,
+                                        now_ns,
+                                    )
+                                    .await;
+                                    let _ = reply.send(other);
+                                }
+                            }
                             Vec::new()
                         }
                         CoordinatorEvent::AdminHttp { path, reply } => {
@@ -676,7 +965,7 @@ where
                                 cores: 1,
                                 nvme: wal
                                     .as_ref()
-                                    .map_or_else(NvmeInspect::default, LocalWalStore::inspect),
+                                    .map_or_else(NvmeInspect::default, AsyncTokioWal::inspect),
                                 net_rx_packets: rx_packets,
                                 net_tx_packets: tx_packets,
                                 net_tx_drops: 0,
@@ -729,13 +1018,21 @@ where
                     };
 
                     if !actions.is_empty() {
-                        execute_actions(
+                        let res = execute_actions(
                             actions,
                             &transport,
-                            &mut wal,
+                            &wal,
                             &s3_tx,
                             now_ns,
                             &mut tx_packets,
+                        )
+                        .await;
+                        finish_durable_s3_completions(
+                            res.durable_completions,
+                            &mut engine,
+                            &wal,
+                            &mut pending_durable_s3,
+                            now_ns,
                         )
                         .await;
                     }
@@ -757,41 +1054,120 @@ where
     })
 }
 
+async fn finish_durable_s3_completions<P: cluster_core::PartitionState>(
+    completions: Vec<ClusterAction>,
+    engine: &mut ClusterEngine<P>,
+    wal: &Option<AsyncTokioWal>,
+    pending_durable_s3: &mut BTreeMap<u64, PendingDurableReply>,
+    now_ns: u64,
+) {
+    for act in completions {
+        let ClusterAction::CompleteDurableS3Write(done) = act else {
+            continue;
+        };
+        let Some(pending) = pending_durable_s3.remove(&done.durable_write_id) else {
+            if !done.ok {
+                engine.abort_staged_write(done.tablet_id, done.lsn, false);
+            }
+            continue;
+        };
+        if !done.ok {
+            let msg = done.error.as_deref().unwrap_or("s3_durable_write_failed");
+            let _ = pending.reply.send(AppOutcome::Respond(AppResponse::error_json(
+                "503 Service Unavailable",
+                msg,
+            )));
+            continue;
+        }
+        if let Some(w) = wal.as_ref()
+            && w.append_tablet(
+                done.tablet_id,
+                done.epoch,
+                done.lsn,
+                done.wal_payload,
+                now_ns,
+            )
+            .await
+            .is_err()
+        {
+            engine.abort_staged_write(done.tablet_id, done.lsn, false);
+            let _ = pending.reply.send(AppOutcome::Respond(AppResponse::error_json(
+                "503 Service Unavailable",
+                "wal_persist_failed",
+            )));
+            continue;
+        }
+        match engine.commit_staged_durable_s3(
+            done.tablet_id,
+            done.epoch,
+            done.lsn,
+            done.key,
+            done.etag,
+            now_ns,
+        ) {
+            Ok(_) => {
+                let _ = pending.reply.send(AppOutcome::Respond(pending.response));
+            }
+            Err(err) => {
+                let _ = pending.reply.send(AppOutcome::Respond(AppResponse::error_json(
+                    "503 Service Unavailable",
+                    err,
+                )));
+            }
+        }
+    }
+}
+
 async fn execute_actions(
     actions: Vec<ClusterAction>,
     transport: &TokioControlTransport,
-    wal: &mut Option<LocalWalStore>,
+    wal: &Option<AsyncTokioWal>,
     s3_tx: &Option<mpsc::UnboundedSender<S3Job>>,
     now_ns: u64,
     tx_packets: &mut u64,
-) {
-    // Pass 1: persist WAL frames BEFORE emitting any control packets (Raft durability invariant).
-    // Fail closed: if persisting Raft persistent state fails, suppress outbound Raft RPCs
-    // so votes/append ACKs are never emitted without durable term/vote/log storage.
+) -> ActionExecResult {
+    // Pass 1: persist WAL frames off-executor BEFORE emitting any control packets
+    // (Raft Persist-Before-Send and tablet WAL Persist-Before-ACK invariants).
     let mut raft_persist_ok = true;
+    let mut tablet_wal_ok = true;
     for act in &actions {
         match act {
             ClusterAction::PersistRaftState { bytes } => {
-                if let Some(w) = wal.as_mut()
-                    && w.append_raft(bytes, now_ns).is_err()
+                if let Some(w) = wal.as_ref()
+                    && w.append_raft(bytes.clone(), now_ns).await.is_err()
                 {
                     raft_persist_ok = false;
                 }
             }
             ClusterAction::PersistTabletWal {
                 tablet_id,
+                epoch,
                 lsn,
                 payload,
             } => {
-                if let Some(w) = wal.as_mut() {
-                    let _ = w.append_tablet(*tablet_id, *lsn, payload, now_ns);
+                if let Some(w) = wal.as_ref()
+                    && w.append_tablet(*tablet_id, *epoch, *lsn, payload.clone(), now_ns)
+                        .await
+                        .is_err()
+                {
+                    tablet_wal_ok = false;
+                }
+            }
+            ClusterAction::CompactTabletWal {
+                tablet_id,
+                epoch,
+                checkpointed_lsn,
+            } => {
+                if let Some(w) = wal.as_ref() {
+                    w.compact_tablet(*tablet_id, *epoch, *checkpointed_lsn);
                 }
             }
             _ => {}
         }
     }
 
-    // Pass 2: transmit control envelopes and dispatch S3 jobs.
+    // Pass 2: transmit control envelopes, dispatch S3 jobs, and collect durable S3 completions.
+    let mut durable_completions = Vec::new();
     for act in actions {
         match act.into_control_envelope() {
             Ok(env) => {
@@ -825,8 +1201,29 @@ async fn execute_actions(
                     let _ = tx.send(S3Job::Hydrate { tablet_id, prefix });
                 }
             }
+            Err(ClusterAction::S3GcTabletSnapshots {
+                prefix,
+                confirmed_key,
+                retain_count,
+                ..
+            }) => {
+                if let Some(tx) = s3_tx {
+                    let _ = tx.send(S3Job::GcSnapshots {
+                        prefix,
+                        confirmed_key,
+                        retain_count,
+                    });
+                }
+            }
+            Err(done @ ClusterAction::CompleteDurableS3Write(_)) => {
+                durable_completions.push(done);
+            }
             Err(_) => {}
         }
+    }
+    ActionExecResult {
+        tablet_wal_ok,
+        durable_completions,
     }
 }
 
@@ -946,6 +1343,19 @@ async fn s3_worker_loop(
                         if ev_tx.send(ev).is_err() {
                             break;
                         }
+                    }
+                    S3Job::GcSnapshots {
+                        prefix,
+                        confirmed_key,
+                        retain_count,
+                    } => {
+                        let _ = gc_obsolete_snapshots(
+                            &S3StoreAdapter(&client),
+                            &prefix,
+                            &confirmed_key,
+                            retain_count,
+                        )
+                        .await;
                     }
                     S3Job::Hydrate { tablet_id, prefix } => {
                         let res = hydrate_latest_snapshot(&S3StoreAdapter(&client), &prefix).await;
@@ -1210,7 +1620,14 @@ async fn handle_http_conn<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     match outcome {
-        AppOutcome::Respond(resp) => {
+        AppOutcome::Respond(resp) | AppOutcome::PersistThenRespond { response: resp, .. } => {
+            write_response(&mut stream, resp.status, resp.content_type, &resp.body).await?;
+        }
+        AppOutcome::DeferDurableS3 { .. } => {
+            let resp = AppResponse::error_json(
+                "500 Internal Server Error",
+                "unresolved_durable_s3_outcome",
+            );
             write_response(&mut stream, resp.status, resp.content_type, &resp.body).await?;
         }
         AppOutcome::Forward {

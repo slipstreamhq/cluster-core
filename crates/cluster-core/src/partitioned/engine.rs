@@ -4,6 +4,7 @@
 //! handoff strategies (`S3Checkpoint`, `DirectPeerStream`, `StatelessFence`, `Hybrid`).
 
 use alloc::{
+    boxed::Box,
     collections::{BTreeMap, BTreeSet, VecDeque},
     format,
     string::String,
@@ -28,7 +29,7 @@ use crate::{
         app::{AppContext, AppOutcome, AppRequest, KvApp, PartitionedApp},
         shard::{RemoteShardTabletMeta, ShardTopologySnapshot},
         tablet_store::{
-            KvPartition, PartitionState, TabletStore, parse_snapshot_key_epoch,
+            KvPartition, PartitionState, TabletStore, TabletWalRecord, parse_snapshot_key_epoch,
             tablet_snapshot_key, tablet_snapshot_prefix,
         },
     },
@@ -39,6 +40,32 @@ use crate::{
 
 const MAX_RECENT_S3_OPS: usize = 64;
 const S3_HYDRATE_RETRY_DELAY_NS: u64 = 250_000_000;
+
+/// Payload carried by [`ClusterAction::CompleteDurableS3Write`] (boxed so
+/// hot-path [`ClusterAction`] variants stay compact on the stack).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DurableS3Completion {
+    /// Local owning core index (`0` for Core 0, `>= 1` for AP RSS shard).
+    pub target_core: usize,
+    /// Correlation ID returned by [`AppOutcome::DeferDurableS3`].
+    pub durable_write_id: u64,
+    /// Virtual tablet ID.
+    pub tablet_id: u32,
+    /// Ownership epoch at which the write was staged.
+    pub epoch: u64,
+    /// Candidate tablet LSN.
+    pub lsn: u64,
+    /// S3 snapshot object key.
+    pub key: String,
+    /// Normalized S3 ETag when `ok == true`.
+    pub etag: Option<String>,
+    /// Encoded tablet WAL payload to persist locally before committing.
+    pub wal_payload: Vec<u8>,
+    /// `true` iff S3 PUT succeeded AND quorum/ownership at `epoch` remain valid.
+    pub ok: bool,
+    /// Optional failure reason when `!ok`.
+    pub error: Option<String>,
+}
 
 /// Side-effect emitted by [`ClusterEngine`] for the transport, WAL, S3, and
 /// sibling RSS shard drivers to execute.
@@ -74,10 +101,23 @@ pub enum ClusterAction {
     PersistTabletWal {
         /// Owning virtual tablet ID.
         tablet_id: u32,
+        /// Committed ownership epoch at which this mutation was accepted.
+        epoch: u64,
         /// Monotonic tablet mutation sequence number.
         lsn: u64,
         /// Encoded mutation payload.
         payload: Vec<u8>,
+    },
+    /// Notifies the local WAL store that `tablet_id` is durably persisted in S3
+    /// (or dropped when `epoch == u64::MAX`) through `(epoch, checkpointed_lsn)`,
+    /// enabling bounded crash-atomic WAL compaction.
+    CompactTabletWal {
+        /// Virtual tablet ID.
+        tablet_id: u32,
+        /// Ownership epoch covered by the durable S3 snapshot (or `u64::MAX` on drop).
+        epoch: u64,
+        /// Highest LSN durably persisted in S3 for `epoch`.
+        checkpointed_lsn: u64,
     },
     /// Upload a CRC32C `journal-core` tablet snapshot to S3.
     S3PutTabletSnapshot {
@@ -93,6 +133,24 @@ pub enum ClusterAction {
         bytes: Vec<u8>,
         /// If `Some(drain_epoch)`, completing this PUT unblocks Phase 1 drain.
         for_drain_epoch: Option<u64>,
+    },
+    /// Signals the host that a synchronous `?durable=s3` write-through snapshot
+    /// PUT finished (or was cancelled by tablet drop). When `ok` is `true`, the
+    /// host must persist the local WAL record and call
+    /// [`ClusterEngine::commit_staged_durable_s3`] (or the owning AP shard's
+    /// commit method) before replying `200 OK` to the deferred HTTP client.
+    CompleteDurableS3Write(Box<DurableS3Completion>),
+    /// Best-effort garbage collection of obsolete S3 tablet snapshots strictly
+    /// older than `confirmed_key`, retaining at least `retain_count` newest snapshots.
+    S3GcTabletSnapshots {
+        /// Virtual tablet ID.
+        tablet_id: u32,
+        /// Tablet S3 key prefix (`clusters/<cluster>/tablets/tablet-<id>/`).
+        prefix: String,
+        /// Durably confirmed latest S3 snapshot key (never deleted, nor any key `>` it).
+        confirmed_key: String,
+        /// Minimum newest snapshots retained per tablet (`>= 1`).
+        retain_count: usize,
     },
     /// Hydrate a newly assigned tablet from the latest S3 snapshot under `prefix`.
     S3HydrateTablet {
@@ -204,6 +262,25 @@ struct PendingEpochFence {
     retry_at_ns: u64,
 }
 
+#[derive(Clone, Debug)]
+struct StagedCore0Write {
+    epoch: u64,
+    lsn: u64,
+    payload: Vec<u8>,
+    durable_write_id: Option<u64>,
+    s3_key: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingShardDurableS3 {
+    target_core: usize,
+    durable_write_id: u64,
+    epoch: u64,
+    lsn: u64,
+    key: String,
+    wal_payload: Vec<u8>,
+}
+
 /// Partitioned-app cluster engine composing [`ClusterControlPlane`] +
 /// [`TabletStore<P>`] + selectable S3 / P2P / Stateless handoff.
 pub struct ClusterEngine<P: PartitionState = KvPartition> {
@@ -211,7 +288,11 @@ pub struct ClusterEngine<P: PartitionState = KvPartition> {
     store: TabletStore<P>,
     local_shards: usize,
     remote_shard_meta: BTreeMap<u32, RemoteShardTabletMeta>,
-    s3_put_lsns: BTreeMap<u32, u64>,
+    staged_writes: BTreeMap<u32, StagedCore0Write>,
+    pending_shard_durable_s3: BTreeMap<u32, PendingShardDurableS3>,
+    recovered_wal: BTreeMap<u32, Vec<TabletWalRecord>>,
+    next_durable_write_id: u64,
+    s3_put_meta: BTreeMap<u32, (u64, u64)>,
     s3_puts_in_flight: BTreeSet<u32>,
     s3_hydrates_in_flight: BTreeMap<u32, (u64, String)>,
     pending_s3_hydrate_retries: BTreeMap<u32, (u64, String, u64)>,
@@ -288,7 +369,11 @@ impl<P: PartitionState> ClusterEngine<P> {
             store: TabletStore::new(),
             local_shards: 1,
             remote_shard_meta: BTreeMap::new(),
-            s3_put_lsns: BTreeMap::new(),
+            staged_writes: BTreeMap::new(),
+            pending_shard_durable_s3: BTreeMap::new(),
+            recovered_wal: BTreeMap::new(),
+            next_durable_write_id: 1,
+            s3_put_meta: BTreeMap::new(),
             s3_puts_in_flight: BTreeSet::new(),
             s3_hydrates_in_flight: BTreeMap::new(),
             pending_s3_hydrate_retries: BTreeMap::new(),
@@ -299,6 +384,281 @@ impl<P: PartitionState> ClusterEngine<P> {
         };
         engine.schedule_boot_s3_hydrations();
         engine
+    }
+
+    /// Loads recovered CRC32C [`TabletWalRecord`]s from local disk / NVMe WAL.
+    ///
+    /// - Records for Core-0 tablets that are currently owned and **not** hydrating
+    ///   are replayed immediately (matching `record.epoch == owner.epoch`).
+    /// - Records for hydrating or not-yet-activated tablets are retained and
+    ///   replayed atomically right after S3 hydration or Raft log activation.
+    ///
+    /// Returns the number of WAL records immediately replayed onto Core 0.
+    pub fn load_recovered_tablet_wal(&mut self, records: Vec<TabletWalRecord>) -> usize {
+        for rec in records {
+            if self.core_for_tablet(rec.tablet_id) == 0 {
+                self.recovered_wal
+                    .entry(rec.tablet_id)
+                    .or_default()
+                    .push(rec);
+            }
+        }
+        let local_node = NodeId(self.node_id());
+        let tids: Vec<u32> = self.recovered_wal.keys().copied().collect();
+        let mut replayed_total = 0usize;
+        for tid in tids {
+            let Some(owner) = self.control.tablet_owner(tid) else {
+                continue;
+            };
+            if owner.node != local_node
+                || self.is_tablet_hydrating(tid)
+                || self.control.is_draining(tid)
+            {
+                continue;
+            }
+            let owner_epoch = owner.epoch.as_u64();
+            let min_lsn = self.store.get_tablet(tid).map_or(0, |t| t.lsn);
+            if let Some(recs) = self.recovered_wal.get(&tid).cloned()
+                && let Ok(n) = self.store.replay_wal_records(tid, &recs, owner_epoch, min_lsn)
+            {
+                replayed_total = replayed_total.saturating_add(n);
+            }
+            if let Some(recs) = self.recovered_wal.get_mut(&tid) {
+                recs.retain(|r| r.epoch > owner_epoch);
+                if recs.is_empty() {
+                    self.recovered_wal.remove(&tid);
+                }
+            }
+        }
+        replayed_total
+    }
+
+    /// Returns `true` if `tablet_id` currently has an uncommitted staged write
+    /// in flight on Core 0.
+    #[inline]
+    #[must_use]
+    pub fn has_staged_write(&self, tablet_id: u32) -> bool {
+        self.staged_writes.contains_key(&tablet_id)
+            || self.pending_shard_durable_s3.contains_key(&tablet_id)
+    }
+
+    pub(crate) fn stage_wal_write(
+        &mut self,
+        tablet_id: u32,
+        epoch: u64,
+        payload: Vec<u8>,
+    ) -> Result<u64, &'static str> {
+        if self.staged_writes.contains_key(&tablet_id) {
+            return Err("tablet_busy");
+        }
+        let lsn = self.store.next_lsn(tablet_id);
+        self.staged_writes.insert(
+            tablet_id,
+            StagedCore0Write {
+                epoch,
+                lsn,
+                payload,
+                durable_write_id: None,
+                s3_key: None,
+            },
+        );
+        Ok(lsn)
+    }
+
+    pub(crate) fn stage_durable_s3_write(
+        &mut self,
+        tablet_id: u32,
+        epoch: u64,
+        payload: Vec<u8>,
+    ) -> Result<(u64, u64, String, Vec<u8>), &'static str> {
+        if !self.config().s3_enabled() {
+            return Err("s3_not_enabled");
+        }
+        if self.staged_writes.contains_key(&tablet_id) || self.s3_puts_in_flight.contains(&tablet_id)
+        {
+            return Err("tablet_busy");
+        }
+        let lsn = self.store.next_lsn(tablet_id);
+        let bytes = self
+            .store
+            .encode_candidate_snapshot(tablet_id, lsn, &payload)?;
+        let key = tablet_snapshot_key(&self.config().cluster_name, tablet_id, epoch, lsn);
+        let id = self.next_durable_write_id;
+        self.next_durable_write_id = id.saturating_add(1);
+        self.staged_writes.insert(
+            tablet_id,
+            StagedCore0Write {
+                epoch,
+                lsn,
+                payload,
+                durable_write_id: Some(id),
+                s3_key: Some(key.clone()),
+            },
+        );
+        self.s3_puts_in_flight.insert(tablet_id);
+        self.s3_put_meta.insert(tablet_id, (epoch, lsn));
+        Ok((id, lsn, key, bytes))
+    }
+
+    /// Registers and dispatches an AP RSS shard's synchronous `?durable=s3` PUT
+    /// through Core 0's S3 worker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_shard_durable_s3_put(
+        &mut self,
+        target_core: usize,
+        durable_write_id: u64,
+        tablet_id: u32,
+        epoch: u64,
+        lsn: u64,
+        key: String,
+        bytes: Vec<u8>,
+        wal_payload: Vec<u8>,
+    ) -> Vec<ClusterAction> {
+        let mut out = Vec::new();
+        if !self.config().s3_enabled()
+            || self.s3_puts_in_flight.contains(&tablet_id)
+            || self.pending_shard_durable_s3.contains_key(&tablet_id)
+        {
+            out.push(ClusterAction::CompleteDurableS3Write(Box::new(
+                DurableS3Completion {
+                    target_core,
+                    durable_write_id,
+                    tablet_id,
+                    epoch,
+                    lsn,
+                    key,
+                    etag: None,
+                    wal_payload,
+                    ok: false,
+                    error: Some(String::from("tablet_busy_or_s3_disabled")),
+                },
+            )));
+            return out;
+        }
+        self.pending_shard_durable_s3.insert(
+            tablet_id,
+            PendingShardDurableS3 {
+                target_core,
+                durable_write_id,
+                epoch,
+                lsn,
+                key: key.clone(),
+                wal_payload,
+            },
+        );
+        self.s3_puts_in_flight.insert(tablet_id);
+        self.s3_put_meta.insert(tablet_id, (epoch, lsn));
+        out.push(ClusterAction::S3PutTabletSnapshot {
+            tablet_id,
+            epoch,
+            lsn,
+            key,
+            bytes,
+            for_drain_epoch: None,
+        });
+        out
+    }
+
+    /// Returns `true` if staged write `(tablet_id, epoch, lsn)` on Core 0 is
+    /// still authorized to commit (valid quorum lease, ownership, epoch, not draining).
+    #[must_use]
+    pub fn can_commit_staged_write(
+        &self,
+        tablet_id: u32,
+        epoch: u64,
+        lsn: u64,
+        now_ns: u64,
+    ) -> bool {
+        if !self.control.has_quorum_lease(now_ns)
+            || self.control.is_self_quarantined()
+            || self.control.is_draining(tablet_id)
+            || self.is_tablet_hydrating(tablet_id)
+        {
+            return false;
+        }
+        let local_node = NodeId(self.node_id());
+        let owned = self
+            .control
+            .tablet_owner(tablet_id)
+            .is_some_and(|o| o.node == local_node && o.epoch.as_u64() == epoch);
+        owned
+            && self
+                .staged_writes
+                .get(&tablet_id)
+                .is_some_and(|w| w.epoch == epoch && w.lsn == lsn)
+    }
+
+    /// Commits a previously staged local WAL write into Core 0's [`TabletStore`]
+    /// AFTER durable WAL persistence succeeds.
+    pub fn commit_staged_write(
+        &mut self,
+        tablet_id: u32,
+        epoch: u64,
+        lsn: u64,
+        now_ns: u64,
+    ) -> Result<u64, &'static str> {
+        if !self.can_commit_staged_write(tablet_id, epoch, lsn, now_ns) {
+            self.abort_staged_write(tablet_id, lsn, true);
+            return Err("quorum_or_ownership_lost");
+        }
+        let Some(staged) = self.staged_writes.remove(&tablet_id) else {
+            return Err("missing_staged_write");
+        };
+        let items = self
+            .store
+            .apply_committed_wal(tablet_id, lsn, &staged.payload)?;
+        self.recovered_wal.remove(&tablet_id);
+        Ok(items)
+    }
+
+    /// Commits a previously staged `?durable=s3` write into Core 0's
+    /// [`TabletStore`] AFTER both S3 PUT and local WAL persistence succeed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_staged_durable_s3(
+        &mut self,
+        tablet_id: u32,
+        epoch: u64,
+        lsn: u64,
+        s3_key: String,
+        s3_etag: Option<String>,
+        now_ns: u64,
+    ) -> Result<u64, &'static str> {
+        if !self.can_commit_staged_write(tablet_id, epoch, lsn, now_ns) {
+            self.abort_staged_write(tablet_id, lsn, true);
+            return Err("quorum_or_ownership_lost");
+        }
+        let Some(staged) = self.staged_writes.remove(&tablet_id) else {
+            return Err("missing_staged_write");
+        };
+        let items = self
+            .store
+            .apply_committed_wal(tablet_id, lsn, &staged.payload)?;
+        let tm = self.store.tablet_mut(tablet_id);
+        if tm.lsn <= lsn {
+            tm.dirty = false;
+        }
+        tm.last_checkpoint_ns = now_ns;
+        tm.last_s3_key = Some(s3_key);
+        tm.last_s3_etag = s3_etag;
+        self.recovered_wal.remove(&tablet_id);
+        Ok(items)
+    }
+
+    /// Aborts a staged write on Core 0 without mutating [`TabletStore`].
+    ///
+    /// Pass `wal_hit_disk = true` if the WAL record was already written to disk
+    /// (preventing LSN reuse on later writes).
+    pub fn abort_staged_write(&mut self, tablet_id: u32, lsn: u64, wal_hit_disk: bool) {
+        if self
+            .staged_writes
+            .get(&tablet_id)
+            .is_some_and(|w| w.lsn == lsn)
+        {
+            self.staged_writes.remove(&tablet_id);
+            if wal_hit_disk {
+                self.store.bump_lsn_floor(tablet_id, lsn);
+            }
+        }
     }
 
     /// Configures multi-core local RSS sharding across `local_shards` CPU cores.
@@ -560,7 +920,7 @@ impl<P: PartitionState> ClusterEngine<P> {
         }
         let key = tablet_snapshot_key(&self.config().cluster_name, tablet_id, epoch, lsn);
         self.s3_puts_in_flight.insert(tablet_id);
-        self.s3_put_lsns.insert(tablet_id, lsn);
+        self.s3_put_meta.insert(tablet_id, (epoch, lsn));
         if let Some(m) = self.remote_shard_meta.get_mut(&tablet_id) {
             m.last_checkpoint_ns = now_ns;
         }
@@ -701,7 +1061,7 @@ impl<P: PartitionState> ClusterEngine<P> {
             }
             fence.retry_at_ns = 0;
             self.s3_puts_in_flight.insert(tid);
-            self.s3_put_lsns.insert(tid, fence.lsn);
+            self.s3_put_meta.insert(tid, (fence.epoch, fence.lsn));
             out.push(ClusterAction::S3PutTabletSnapshot {
                 tablet_id: tid,
                 epoch: fence.epoch,
@@ -780,7 +1140,9 @@ impl<P: PartitionState> ClusterEngine<P> {
     ) -> Vec<ClusterAction> {
         let mut out = Vec::new();
         self.s3_puts_in_flight.remove(&tablet_id);
-        let uploaded_lsn = self.s3_put_lsns.remove(&tablet_id).unwrap_or(0);
+        let (uploaded_epoch, uploaded_lsn) = self.s3_put_meta.remove(&tablet_id).unwrap_or_else(|| {
+            (parse_snapshot_key_epoch(&key).unwrap_or(0), 0)
+        });
         self.record_s3_op(
             now_ns,
             "PUT",
@@ -790,8 +1152,123 @@ impl<P: PartitionState> ClusterEngine<P> {
             latency_ms,
             ok,
             etag.clone(),
-            error,
+            error.clone(),
         );
+        // Handle synchronous `?durable=s3` write-through completion (Core 0 or AP shard).
+        let matching_core0_durable = self
+            .staged_writes
+            .get(&tablet_id)
+            .is_some_and(|w| w.durable_write_id.is_some() && w.s3_key.as_deref() == Some(key.as_str()));
+        if matching_core0_durable {
+            let Some(staged) = self.staged_writes.get(&tablet_id).cloned() else {
+                return out;
+            };
+            let durable_write_id = staged.durable_write_id.unwrap_or(0);
+            let authorized = ok
+                && self.can_commit_staged_write(tablet_id, staged.epoch, staged.lsn, now_ns);
+            if !authorized {
+                self.staged_writes.remove(&tablet_id);
+            }
+            if ok {
+                out.push(ClusterAction::CompactTabletWal {
+                    tablet_id,
+                    epoch: staged.epoch,
+                    checkpointed_lsn: staged.lsn,
+                });
+                if self.config().s3_snapshot_retention > 0 {
+                    out.push(ClusterAction::S3GcTabletSnapshots {
+                        tablet_id,
+                        prefix: tablet_snapshot_prefix(&self.config().cluster_name, tablet_id),
+                        confirmed_key: key.clone(),
+                        retain_count: self.config().s3_snapshot_retention,
+                    });
+                }
+            }
+            out.push(ClusterAction::CompleteDurableS3Write(Box::new(
+                DurableS3Completion {
+                    target_core: 0,
+                    durable_write_id,
+                    tablet_id,
+                    epoch: staged.epoch,
+                    lsn: staged.lsn,
+                    key,
+                    etag,
+                    wal_payload: staged.payload,
+                    ok: authorized,
+                    error: if authorized {
+                        None
+                    } else if ok {
+                        Some(String::from("quorum_or_ownership_lost"))
+                    } else {
+                        error.or_else(|| Some(String::from("s3_durable_write_failed")))
+                    },
+                },
+            )));
+            return out;
+        }
+        let matching_shard_durable = self
+            .pending_shard_durable_s3
+            .get(&tablet_id)
+            .is_some_and(|p| p.key == key);
+        if matching_shard_durable {
+            if let Some(pending) = self.pending_shard_durable_s3.remove(&tablet_id) {
+                let local_node = NodeId(self.node_id());
+                let still_owned = ok
+                    && self.control.has_quorum_lease(now_ns)
+                    && !self.control.is_self_quarantined()
+                    && !self.control.is_draining(tablet_id)
+                    && self
+                        .control
+                        .tablet_owner(tablet_id)
+                        .is_some_and(|o| o.node == local_node && o.epoch.as_u64() == pending.epoch);
+                if still_owned {
+                    let m = self.remote_shard_meta.entry(tablet_id).or_default();
+                    m.lsn = m.lsn.max(pending.lsn);
+                    if m.lsn <= pending.lsn {
+                        m.dirty = false;
+                    }
+                    m.last_checkpoint_ns = now_ns;
+                    m.last_s3_key = Some(key.clone());
+                    m.last_s3_etag = etag.clone();
+                }
+                if ok {
+                    out.push(ClusterAction::CompactTabletWal {
+                        tablet_id,
+                        epoch: pending.epoch,
+                        checkpointed_lsn: pending.lsn,
+                    });
+                    if self.config().s3_snapshot_retention > 0 {
+                        out.push(ClusterAction::S3GcTabletSnapshots {
+                            tablet_id,
+                            prefix: tablet_snapshot_prefix(&self.config().cluster_name, tablet_id),
+                            confirmed_key: key.clone(),
+                            retain_count: self.config().s3_snapshot_retention,
+                        });
+                    }
+                }
+                out.push(ClusterAction::CompleteDurableS3Write(Box::new(
+                    DurableS3Completion {
+                        target_core: pending.target_core,
+                        durable_write_id: pending.durable_write_id,
+                        tablet_id,
+                        epoch: pending.epoch,
+                        lsn: pending.lsn,
+                        key,
+                        etag,
+                        wal_payload: pending.wal_payload,
+                        ok: still_owned,
+                        error: if still_owned {
+                            None
+                        } else if ok {
+                            Some(String::from("quorum_or_ownership_lost"))
+                        } else {
+                            error.or_else(|| Some(String::from("s3_durable_write_failed")))
+                        },
+                    },
+                )));
+            }
+            return out;
+        }
         // Handle S3 Epoch-Fence-on-Hydration completion before regular checkpoint bookkeeping.
         let matching_fence = self
             .pending_epoch_fences
@@ -801,6 +1278,14 @@ impl<P: PartitionState> ClusterEngine<P> {
             if ok {
                 let fence = self.pending_epoch_fences.remove(&tablet_id);
                 if let Some(fence) = fence {
+                    if self.config().s3_snapshot_retention > 0 {
+                        out.push(ClusterAction::S3GcTabletSnapshots {
+                            tablet_id,
+                            prefix: tablet_snapshot_prefix(&self.config().cluster_name, tablet_id),
+                            confirmed_key: key.clone(),
+                            retain_count: self.config().s3_snapshot_retention,
+                        });
+                    }
                     let local_node = NodeId(self.node_id());
                     let still_owned = self.control.tablet_owner(tablet_id).is_some_and(|o| {
                         o.node == local_node && o.epoch.as_u64() == fence.epoch
@@ -841,6 +1326,19 @@ impl<P: PartitionState> ClusterEngine<P> {
             return out;
         }
         if ok {
+            out.push(ClusterAction::CompactTabletWal {
+                tablet_id,
+                epoch: uploaded_epoch,
+                checkpointed_lsn: uploaded_lsn,
+            });
+            if self.config().s3_snapshot_retention > 0 {
+                out.push(ClusterAction::S3GcTabletSnapshots {
+                    tablet_id,
+                    prefix: tablet_snapshot_prefix(&self.config().cluster_name, tablet_id),
+                    confirmed_key: key.clone(),
+                    retain_count: self.config().s3_snapshot_retention,
+                });
+            }
             let core_idx = self.core_for_tablet(tablet_id);
             if core_idx == 0 {
                 if let Some(t) = self.store.get_tablet(tablet_id) {
@@ -970,40 +1468,92 @@ impl<P: PartitionState> ClusterEngine<P> {
                     Some(0)
                 };
 
-                if !need_retry && let Some(lsn) = decoded_lsn && needs_epoch_fence {
-                    // S3 Epoch-Fence-on-Hydration: keep `hydrating = true` until a
-                    // snapshot at `owner.epoch` is durably written to S3 so a delayed
-                    // async PUT from an earlier epoch can never outrank us after crash.
-                    self.store.mark_hydrating(tablet_id);
-                    let (enc_lsn, fence_bytes) = self.store.encode_tablet_snapshot(tablet_id);
-                    let fence_lsn = enc_lsn.max(lsn);
-                    let fence_key = tablet_snapshot_key(
-                        &self.config().cluster_name,
-                        tablet_id,
-                        owner.epoch.as_u64(),
-                        fence_lsn,
-                    );
-                    self.pending_epoch_fences.insert(
-                        tablet_id,
-                        PendingEpochFence {
-                            epoch: owner.epoch.as_u64(),
-                            key: fence_key.clone(),
+                if !need_retry && let Some(base_lsn) = decoded_lsn {
+                    // Replay any epoch-matched local WAL records newer than the
+                    // hydrated S3 snapshot BEFORE clearing hydration or encoding
+                    // an epoch-fence snapshot (`RPO = 0` crash recovery).
+                    let owner_ep = owner.epoch.as_u64();
+                    let mut final_lsn = base_lsn;
+                    if hydrated_epoch.is_none_or(|he| owner_ep >= he)
+                        && let Some(recs) = self.recovered_wal.get(&tablet_id).cloned()
+                    {
+                        let min_lsn = if hydrated_epoch == Some(owner_ep) {
+                            base_lsn
+                        } else {
+                            0
+                        };
+                        match self
+                            .store
+                            .replay_wal_records(tablet_id, &recs, owner_ep, min_lsn)
+                        {
+                            Ok(replayed) => {
+                                if replayed > 0 {
+                                    final_lsn = self
+                                        .store
+                                        .get_tablet(tablet_id)
+                                        .map_or(base_lsn, |t| t.lsn);
+                                    self.control.record_event(
+                                        now_ns,
+                                        "wal_replay",
+                                        format!(
+                                            "tablet-{tablet_id} replayed {replayed} local WAL record(s) at epoch {owner_ep} (lsn={final_lsn})"
+                                        ),
+                                    );
+                                }
+                                if let Some(rem) = self.recovered_wal.get_mut(&tablet_id) {
+                                    rem.retain(|r| r.epoch > owner_ep);
+                                    if rem.is_empty() {
+                                        self.recovered_wal.remove(&tablet_id);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                self.control.record_event(
+                                    now_ns,
+                                    "wal_replay_err",
+                                    format!(
+                                        "tablet-{tablet_id} WAL replay error at epoch {owner_ep}: {err}"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+
+                    if needs_epoch_fence {
+                        // S3 Epoch-Fence-on-Hydration: keep `hydrating = true` until a
+                        // snapshot at `owner.epoch` is durably written to S3 so a delayed
+                        // async PUT from an earlier epoch can never outrank us after crash.
+                        self.store.mark_hydrating(tablet_id);
+                        let (enc_lsn, fence_bytes) = self.store.encode_tablet_snapshot(tablet_id);
+                        let fence_lsn = enc_lsn.max(final_lsn);
+                        let fence_key = tablet_snapshot_key(
+                            &self.config().cluster_name,
+                            tablet_id,
+                            owner_ep,
+                            fence_lsn,
+                        );
+                        self.pending_epoch_fences.insert(
+                            tablet_id,
+                            PendingEpochFence {
+                                epoch: owner_ep,
+                                key: fence_key.clone(),
+                                lsn: fence_lsn,
+                                bytes: fence_bytes.clone(),
+                                raw_for_shard: None,
+                                retry_at_ns: 0,
+                            },
+                        );
+                        self.s3_puts_in_flight.insert(tablet_id);
+                        self.s3_put_meta.insert(tablet_id, (owner_ep, fence_lsn));
+                        out.push(ClusterAction::S3PutTabletSnapshot {
+                            tablet_id,
+                            epoch: owner_ep,
                             lsn: fence_lsn,
-                            bytes: fence_bytes.clone(),
-                            raw_for_shard: None,
-                            retry_at_ns: 0,
-                        },
-                    );
-                    self.s3_puts_in_flight.insert(tablet_id);
-                    self.s3_put_lsns.insert(tablet_id, fence_lsn);
-                    out.push(ClusterAction::S3PutTabletSnapshot {
-                        tablet_id,
-                        epoch: owner.epoch.as_u64(),
-                        lsn: fence_lsn,
-                        key: fence_key,
-                        bytes: fence_bytes,
-                        for_drain_epoch: None,
-                    });
+                            key: fence_key,
+                            bytes: fence_bytes,
+                            for_drain_epoch: None,
+                        });
+                    }
                 }
             } else {
                 let valid_lsn = match snapshot_bytes.as_deref() {
@@ -1049,7 +1599,8 @@ impl<P: PartitionState> ClusterEngine<P> {
                             },
                         );
                         self.s3_puts_in_flight.insert(tablet_id);
-                        self.s3_put_lsns.insert(tablet_id, lsn);
+                        self.s3_put_meta
+                            .insert(tablet_id, (owner.epoch.as_u64(), lsn));
                         out.push(ClusterAction::S3PutTabletSnapshot {
                             tablet_id,
                             epoch: owner.epoch.as_u64(),
@@ -1210,7 +1761,10 @@ impl<P: PartitionState> ClusterEngine<P> {
             .map(|(i, o)| (i as u32, o.epoch.as_u64()))
             .collect();
         for (tid, epoch) in owners {
-            if self.s3_puts_in_flight.contains(&tid) || self.control.is_draining(tid) {
+            if self.s3_puts_in_flight.contains(&tid)
+                || self.control.is_draining(tid)
+                || self.has_staged_write(tid)
+            {
                 continue;
             }
             let core_idx = self.core_for_tablet(tid);
@@ -1223,7 +1777,7 @@ impl<P: PartitionState> ClusterEngine<P> {
                     let (lsn, bytes) = self.store.encode_tablet_snapshot(tid);
                     let key = tablet_snapshot_key(&self.config().cluster_name, tid, epoch, lsn);
                     self.s3_puts_in_flight.insert(tid);
-                    self.s3_put_lsns.insert(tid, lsn);
+                    self.s3_put_meta.insert(tid, (epoch, lsn));
                     self.store.tablet_mut(tid).last_checkpoint_ns = now_ns;
                     out.push(ClusterAction::S3PutTabletSnapshot {
                         tablet_id: tid,
@@ -1273,7 +1827,10 @@ impl<P: PartitionState> ClusterEngine<P> {
             .map(|(i, o)| (i as u32, o.epoch.as_u64()))
             .collect();
         for (tid, epoch) in owners {
-            if self.s3_puts_in_flight.contains(&tid) || self.control.is_draining(tid) {
+            if self.s3_puts_in_flight.contains(&tid)
+                || self.control.is_draining(tid)
+                || self.has_staged_write(tid)
+            {
                 continue;
             }
             let core_idx = self.core_for_tablet(tid);
@@ -1287,7 +1844,7 @@ impl<P: PartitionState> ClusterEngine<P> {
                     let (lsn, bytes) = self.store.encode_tablet_snapshot(tid);
                     let key = tablet_snapshot_key(&self.config().cluster_name, tid, epoch, lsn);
                     self.s3_puts_in_flight.insert(tid);
-                    self.s3_put_lsns.insert(tid, lsn);
+                    self.s3_put_meta.insert(tid, (epoch, lsn));
                     self.store.tablet_mut(tid).last_checkpoint_ns = now_ns;
                     out.push(ClusterAction::S3PutTabletSnapshot {
                         tablet_id: tid,
@@ -1422,12 +1979,12 @@ impl<P: PartitionState> ClusterEngine<P> {
                         });
                     }
                 } else if use_s3 {
-                    if !self.s3_puts_in_flight.contains(&tid) {
+                    if !self.s3_puts_in_flight.contains(&tid) && !self.has_staged_write(tid) {
                         if core_idx == 0 {
                             let (lsn, bytes) = self.store.encode_tablet_snapshot(tid);
                             let key = tablet_snapshot_key(&self.config().cluster_name, tid, dep, lsn);
                             self.s3_puts_in_flight.insert(tid);
-                            self.s3_put_lsns.insert(tid, lsn);
+                            self.s3_put_meta.insert(tid, (dep, lsn));
                             out.push(ClusterAction::S3PutTabletSnapshot {
                                 tablet_id: tid,
                                 epoch: dep,
@@ -1466,10 +2023,21 @@ impl<P: PartitionState> ClusterEngine<P> {
                 let core_idx = self.core_for_tablet(tid);
                 match source {
                     HandoffSource::DirectBytes(bytes) => {
+                        let ep = epoch.as_u64();
                         if core_idx == 0 {
-                            let _ = self
+                            if let Ok(installed_lsn) = self
                                 .store
-                                .install_tablet_snapshot(tid, &bytes, None, None, now_ns);
+                                .install_tablet_snapshot(tid, &bytes, None, None, now_ns)
+                                && let Some(recs) = self.recovered_wal.get(&tid).cloned()
+                            {
+                                let _ = self.store.replay_wal_records(tid, &recs, ep, installed_lsn);
+                                if let Some(rem) = self.recovered_wal.get_mut(&tid) {
+                                    rem.retain(|r| r.epoch > ep);
+                                    if rem.is_empty() {
+                                        self.recovered_wal.remove(&tid);
+                                    }
+                                }
+                            }
                         } else {
                             let m = self.remote_shard_meta.entry(tid).or_default();
                             m.hydrating = false;
@@ -1506,10 +2074,29 @@ impl<P: PartitionState> ClusterEngine<P> {
                         }
                     }
                     HandoffSource::Stateless => {
+                        let ep = epoch.as_u64();
                         if core_idx == 0 {
+                            let min_lsn = self.store.get_tablet(tid).map_or(0, |t| t.lsn);
+                            if let Some(recs) = self.recovered_wal.get(&tid).cloned() {
+                                let _ = self.store.replay_wal_records(tid, &recs, ep, min_lsn);
+                                if let Some(rem) = self.recovered_wal.get_mut(&tid) {
+                                    rem.retain(|r| r.epoch > ep);
+                                    if rem.is_empty() {
+                                        self.recovered_wal.remove(&tid);
+                                    }
+                                }
+                            }
                             self.store.tablet_mut(tid).hydrating = false;
                         } else {
-                            self.remote_shard_meta.entry(tid).or_default().hydrating = false;
+                            let m = self.remote_shard_meta.entry(tid).or_default();
+                            m.hydrating = false;
+                            out.push(ClusterAction::InstallShardSnapshot {
+                                target_core: core_idx,
+                                tablet_id: tid,
+                                raw_snapshot: None,
+                                s3_key: None,
+                                s3_etag: None,
+                            });
                         }
                     }
                 }
@@ -1520,8 +2107,48 @@ impl<P: PartitionState> ClusterEngine<P> {
                 self.pending_s3_hydrate_retries.remove(&tid);
                 self.pending_epoch_fences.remove(&tid);
                 self.s3_puts_in_flight.remove(&tid);
-                self.s3_put_lsns.remove(&tid);
+                self.s3_put_meta.remove(&tid);
                 self.pending_p2p_drains.remove(&tid);
+                self.recovered_wal.remove(&tid);
+                if let Some(staged) = self.staged_writes.remove(&tid)
+                    && let Some(durable_write_id) = staged.durable_write_id
+                {
+                    out.push(ClusterAction::CompleteDurableS3Write(Box::new(
+                        DurableS3Completion {
+                            target_core: 0,
+                            durable_write_id,
+                            tablet_id: tid,
+                            epoch: staged.epoch,
+                            lsn: staged.lsn,
+                            key: staged.s3_key.unwrap_or_default(),
+                            etag: None,
+                            wal_payload: staged.payload,
+                            ok: false,
+                            error: Some(String::from("tablet_dropped")),
+                        },
+                    )));
+                }
+                if let Some(pending) = self.pending_shard_durable_s3.remove(&tid) {
+                    out.push(ClusterAction::CompleteDurableS3Write(Box::new(
+                        DurableS3Completion {
+                            target_core: pending.target_core,
+                            durable_write_id: pending.durable_write_id,
+                            tablet_id: tid,
+                            epoch: pending.epoch,
+                            lsn: pending.lsn,
+                            key: pending.key,
+                            etag: None,
+                            wal_payload: pending.wal_payload,
+                            ok: false,
+                            error: Some(String::from("tablet_dropped")),
+                        },
+                    )));
+                }
+                out.push(ClusterAction::CompactTabletWal {
+                    tablet_id: tid,
+                    epoch: u64::MAX,
+                    checkpointed_lsn: u64::MAX,
+                });
                 let core_idx = self.core_for_tablet(tid);
                 if core_idx == 0 {
                     self.store.drop_tablet(tid);
@@ -1589,6 +2216,31 @@ impl ClusterEngine<KvPartition> {
                 body: r.body,
                 actions,
             },
+            AppOutcome::PersistThenRespond {
+                tablet_id,
+                epoch,
+                lsn,
+                response,
+            } => {
+                let _ = self.commit_staged_write(tablet_id, epoch, lsn, now_ns);
+                AppHttpResponse {
+                    status: response.status,
+                    content_type: response.content_type,
+                    body: response.body,
+                    actions,
+                }
+            }
+            AppOutcome::DeferDurableS3 {
+                tablet_id, lsn, ..
+            } => {
+                self.abort_staged_write(tablet_id, lsn, false);
+                AppHttpResponse {
+                    status: "503 Service Unavailable",
+                    content_type: "application/json",
+                    body: b"{\"error\":\"sync_helper_cannot_defer_s3\"}".to_vec(),
+                    actions,
+                }
+            }
             AppOutcome::Forward { .. } | AppOutcome::ForwardLocalCore { .. } => AppHttpResponse {
                 status: "409 Conflict",
                 content_type: "application/json",

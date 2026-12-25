@@ -145,6 +145,7 @@ struct FaultS3State {
     injected_put_503s: AtomicUsize,
     injected_get_503s: AtomicUsize,
     injected_corrupts: AtomicUsize,
+    deleted_objects: AtomicUsize,
 }
 
 async fn spawn_fault_s3(bind_ip: IpAddr) -> (SocketAddr, Arc<FaultS3State>) {
@@ -278,6 +279,11 @@ async fn spawn_fault_s3(bind_ip: IpAddr) -> (SocketAddr, Arc<FaultS3State>) {
                     } else {
                         encode_response("404 Not Found", "text/plain", b"not found", false, None, &mut wire);
                     }
+                } else if method == "DELETE" {
+                    if st.objects.lock().await.remove(&key).is_some() {
+                        st.deleted_objects.fetch_add(1, Ordering::SeqCst);
+                    }
+                    encode_response("204 No Content", "text/plain", b"", false, None, &mut wire);
                 }
                 let _ = stream.write_all(&wire).await;
                 let _ = stream.flush().await;
@@ -1411,6 +1417,283 @@ async fn tokio_jepsen_wal_header_bitflip_fails_closed_and_kill_all_cas_set_recov
     set_hist
         .check()
         .expect("live Tokio kill-all Set-Append history must be monotonic with zero lost writes");
+
+    for h in rebooted {
+        h.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tokio_jepsen_rpo_zero_wal_replay_compaction_durable_s3_and_gc() {
+    use std::io::Write as _;
+
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let (s3_addr, s3_state) = spawn_fault_s3(ip).await;
+    let base_dir = std::env::temp_dir().join(format!(
+        "tokio-jepsen-rpo0-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let dirs: Vec<std::path::PathBuf> = (1..=3).map(|i| base_dir.join(format!("n{i}"))).collect();
+
+    let mut port_pairs = Vec::new();
+    for _ in 0..3 {
+        port_pairs.push(reserve_udp_pair(ip).await);
+    }
+    let seeds: Vec<SeedPeer> = port_pairs
+        .iter()
+        .enumerate()
+        .map(|(i, &(sw, _))| SeedPeer {
+            node_id: (i + 1) as u32,
+            swim_addr: SocketAddr::new(ip, sw),
+        })
+        .collect();
+
+    let spawn_cluster = |epoch: u64| {
+        let port_pairs = port_pairs.clone();
+        let seeds = seeds.clone();
+        let dirs = dirs.clone();
+        async move {
+            let mut hs = Vec::new();
+            for (idx, &(sw, rf)) in port_pairs.iter().enumerate() {
+                let nid = (idx + 1) as u32;
+                let boot = ClusterBootConfig {
+                    cluster_name: String::from("tokio-rpo0"),
+                    node_id: Some(nid),
+                    az: format!("az-{nid}"),
+                    num_tablets: 12,
+                    swim_port: sw,
+                    raft_port: rf,
+                    app_port: 0,
+                    initial_voters: vec![1, 2, 3],
+                    quarantine_grace: Duration::from_millis(800),
+                    s3_checkpoint_interval: Duration::from_secs(60),
+                    s3_snapshot_retention: 2,
+                    s3_endpoint: format!("http://{s3_addr}"),
+                    s3_bucket: String::from("rpo0-bkt"),
+                    s3_path_style: true,
+                    admin: AdminConfig::dedicated(0, "/_glommio"),
+                    seeds: seeds.clone(),
+                    ..Default::default()
+                };
+                let h = spawn_tokio_cluster_node(
+                    KvApp,
+                    TokioHostConfig::new(boot, ip)
+                        .with_transport(TokioTransportKind::Udp)
+                        .with_data_dir(dirs[idx].clone())
+                        .with_node_epoch(epoch),
+                )
+                .await
+                .expect("spawn rpo0 node");
+                hs.push(h);
+            }
+            hs
+        }
+    };
+
+    let handles = spawn_cluster(1).await;
+    for _ in 0..80 {
+        let mut ready = 0usize;
+        for h in &handles {
+            if let Some(snap) = fetch_inspect(h.admin_addr().unwrap()).await
+                && snap.raft.leader_id.is_some()
+                && snap.raft.last_applied >= 1
+                && snap.tablets.iter().all(|t| t.state == "Active")
+            {
+                ready += 1;
+            }
+        }
+        if ready == 3 {
+            break;
+        }
+        time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let t0 = Instant::now();
+    let mut kv_hist = LinearizabilityHistory::new();
+
+    // 1. Write 12 keys (including '=' in key + DELETE) WITHOUT S3 checkpointing!
+    let keys: Vec<String> = (0..11)
+        .map(|i| if i == 0 { String::from("a=b=c") } else { format!("rpo-k{i:02}") })
+        .collect();
+    for (i, k) in keys.iter().enumerate() {
+        let inv = t0.elapsed().as_nanos() as u64;
+        let val = format!("local-wal-val-{i}");
+        let (st, _) =
+            http_call_opt(handles[0].app_addr(), "PUT", &format!("/kv/{k}"), val.as_bytes())
+                .await
+                .expect("put before crash");
+        let cmp = t0.elapsed().as_nanos() as u64;
+        assert_eq!(st, 200);
+        kv_hist.record(
+            1,
+            inv,
+            cmp,
+            KvOpKind::Put {
+                key: k.clone(),
+                value: val.into_bytes(),
+            },
+            KvOutcome::PutOk,
+        );
+    }
+    let (st_del_put, _) =
+        http_call_opt(handles[0].app_addr(), "PUT", "/kv/rpo-del", b"temp")
+            .await
+            .unwrap();
+    assert_eq!(st_del_put, 200);
+    let (st_del, _) = http_call_opt(handles[0].app_addr(), "DELETE", "/kv/rpo-del", b"")
+        .await
+        .unwrap();
+    assert_eq!(st_del, 200);
+    assert_eq!(
+        s3_state.objects.lock().await.len(),
+        0,
+        "S3 must have 0 snapshots before kill-all so recovery comes strictly from tablet.wal"
+    );
+
+    // 2. Hard stop all 3 nodes, append torn-tail bytes to every tablet.wal, and reboot!
+    for h in handles {
+        h.shutdown().await;
+    }
+    for dir in &dirs {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("tablet.wal"))
+            .expect("open tablet.wal for torn tail");
+        f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x7C]).unwrap();
+    }
+
+    let mut rebooted = spawn_cluster(2).await;
+    for _ in 0..80 {
+        let mut ready = 0usize;
+        for h in &rebooted {
+            if let Some(snap) = fetch_inspect(h.admin_addr().unwrap()).await
+                && snap.raft.leader_id.is_some()
+                && snap.raft.last_applied >= 1
+                && snap.tablets.iter().all(|t| t.state == "Active")
+            {
+                ready += 1;
+            }
+        }
+        if ready == 3 {
+            break;
+        }
+        time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // Verify 100% RPO = 0 recovery from tablet.wal!
+    for (i, k) in keys.iter().enumerate() {
+        let inv = t0.elapsed().as_nanos() as u64;
+        let (st, body) = http_call_opt(rebooted[1].app_addr(), "GET", &format!("/kv/{k}"), b"")
+            .await
+            .expect("get after reboot");
+        let cmp = t0.elapsed().as_nanos() as u64;
+        assert_eq!(st, 200, "key {k} must survive crash before S3 checkpoint");
+        assert_eq!(body, format!("local-wal-val-{i}").as_bytes());
+        kv_hist.record(
+            2,
+            inv,
+            cmp,
+            KvOpKind::Get { key: k.clone() },
+            KvOutcome::GetOk(Some(body)),
+        );
+    }
+    let (st_gone, _) = http_call_opt(rebooted[1].app_addr(), "GET", "/kv/rpo-del", b"")
+        .await
+        .unwrap();
+    assert_eq!(st_gone, 404);
+
+    // 3. Synchronous `?durable=s3`: fails closed on S3 503 with zero dirty reads,
+    //    then succeeds and survives TOTAL NODE + DATA_DIR DESTRUCTION!
+    s3_state.fail_put.store(true, Ordering::SeqCst);
+    let (st_fail, _) = http_call_opt(
+        rebooted[0].app_addr(),
+        "PUT",
+        "/kv/tokio-durable-s3?durable=s3",
+        b"MUST_NOT_COMMIT",
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_fail, 503, "?durable=s3 must fail closed on S3 503");
+    let (st_dirty, _) = http_call_opt(rebooted[0].app_addr(), "GET", "/kv/tokio-durable-s3", b"")
+        .await
+        .unwrap();
+    assert_eq!(st_dirty, 404, "failed ?durable=s3 must not pollute RAM");
+
+    s3_state.fail_put.store(false, Ordering::SeqCst);
+    let (st_ok, body_ok) = http_call_opt(
+        rebooted[0].app_addr(),
+        "PUT",
+        "/kv/tokio-durable-s3?durable=s3",
+        b"survived-tokio-disk-loss",
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_ok, 200, "?durable=s3 must succeed once S3 heals");
+    let put_meta: serde_json::Value = serde_json::from_slice(&body_ok).unwrap();
+    let owner_node = put_meta["node"].as_u64().unwrap() as u32;
+    let owner_idx = (owner_node - 1) as usize;
+    let survivor_idx = (0..3).find(|&i| i != owner_idx).unwrap();
+
+    // Permanently destroy the owner node AND wipe its local WAL directory!
+    let doomed = rebooted.remove(owner_idx);
+    doomed.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dirs[owner_idx]);
+    let surv_handle_idx = if survivor_idx > owner_idx {
+        survivor_idx - 1
+    } else {
+        survivor_idx
+    };
+
+    let mut recovered_after_wipe = false;
+    for _ in 0..80 {
+        if let Some((200, body)) = http_call_opt(
+            rebooted[surv_handle_idx].app_addr(),
+            "GET",
+            "/kv/tokio-durable-s3",
+            b"",
+        )
+        .await
+        {
+            assert_eq!(body, b"survived-tokio-disk-loss");
+            recovered_after_wipe = true;
+            break;
+        }
+        time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        recovered_after_wipe,
+        "?durable=s3 write MUST survive permanent owner node + WAL directory destruction!"
+    );
+
+    // 4. Bounded S3 snapshot GC: 10 synchronous durable S3 writes to one key -> deleted_objects > 0!
+    for round in 0..10u32 {
+        let (st, _) = http_call_opt(
+            rebooted[surv_handle_idx].app_addr(),
+            "PUT",
+            "/kv/tokio-gc-key?durable=s3",
+            format!("gc-round-{round}").as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+    }
+    for _ in 0..30 {
+        if s3_state.deleted_objects.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        s3_state.deleted_objects.load(Ordering::SeqCst) >= 5,
+        "S3 snapshot GC must prune obsolete snapshots (deleted={})",
+        s3_state.deleted_objects.load(Ordering::SeqCst)
+    );
+
+    kv_hist
+        .check()
+        .expect("live Tokio RPO=0 history must linearize");
 
     for h in rebooted {
         h.shutdown().await;

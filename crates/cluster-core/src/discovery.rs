@@ -39,6 +39,8 @@ pub const MAX_DISCOVERED_SEEDS: usize = 512;
 pub const DEFAULT_SEED_DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
 /// Default TTL for dynamic S3 membership manifest entries before considered stale.
 pub const DEFAULT_MEMBERSHIP_TTL: Duration = Duration::from_secs(30);
+/// Default S3 tablet snapshot retention count per virtual tablet (`latest` + 1 prior).
+pub const DEFAULT_S3_SNAPSHOT_RETENTION: usize = 2;
 /// Hard anti-OOM ceiling on any single decoded PEM/DER TLS material blob (`64 KiB`).
 pub const MAX_TLS_MATERIAL_BYTES: usize = 64 * 1024;
 
@@ -665,6 +667,9 @@ pub struct ClusterBootConfig {
     pub quarantine_grace: Duration,
     /// Interval between automatic S3 checkpoints for dirty tablets.
     pub s3_checkpoint_interval: Duration,
+    /// Number of newest S3 tablet snapshots retained per virtual tablet after
+    /// durable checkpoint confirmation (`0` disables S3 snapshot GC; default `2`).
+    pub s3_snapshot_retention: usize,
     /// Optional S3 endpoint URL (`http://...` or `https://s3.<region>.amazonaws.com`).
     pub s3_endpoint: String,
     /// Optional S3 bucket name for durable tablet checkpoints and cold-node hydration.
@@ -711,6 +716,7 @@ impl Default for ClusterBootConfig {
             seeds: Vec::new(),
             quarantine_grace: Duration::from_millis(2_500),
             s3_checkpoint_interval: Duration::from_secs(4),
+            s3_snapshot_retention: DEFAULT_S3_SNAPSHOT_RETENTION,
             s3_endpoint: String::new(),
             s3_bucket: String::new(),
             s3_region: String::from("eu-north-1"),
@@ -1011,6 +1017,11 @@ impl ClusterBootConfig {
                         && ms >= 200
                     {
                         cfg.s3_checkpoint_interval = Duration::from_millis(ms);
+                    }
+                }
+                "s3_snapshot_retention" => {
+                    if let Ok(n) = val.parse::<usize>() {
+                        cfg.s3_snapshot_retention = n.min(64);
                     }
                 }
                 "s3_endpoint" => cfg.s3_endpoint = String::from(val),
@@ -1553,4 +1564,59 @@ pub async fn hydrate_latest_snapshot<S: DiscoveryObjectStore>(
     };
     let obj = store.get_object(&latest_key).await?;
     Ok(Some((latest_key, obj.etag, obj.bytes)))
+}
+
+/// Computes obsolete tablet snapshot keys strictly older than `confirmed_key`
+/// while retaining at least `retain_count` newest snapshots (including
+/// `confirmed_key`) and NEVER touching any key `>= confirmed_key`.
+///
+/// Returns an empty vector when `retain_count == 0` (GC disabled).
+#[must_use]
+pub fn select_obsolete_snapshot_keys(
+    keys: Vec<String>,
+    confirmed_key: &str,
+    retain_count: usize,
+) -> Vec<String> {
+    if retain_count == 0 {
+        return Vec::new();
+    }
+    let mut older: Vec<String> = keys
+        .into_iter()
+        .filter(|k| k.as_str() < confirmed_key)
+        .collect();
+    older.sort_unstable();
+    older.dedup();
+    let keep_older = retain_count.saturating_sub(1);
+    if older.len() <= keep_older {
+        return Vec::new();
+    }
+    older.truncate(older.len() - keep_older);
+    older
+}
+
+/// Best-effort garbage collection of obsolete S3 tablet snapshots under `prefix`,
+/// strictly preserving `confirmed_key`, any newer higher-epoch key
+/// (`> confirmed_key`), and at least `retain_count` newest snapshots overall.
+///
+/// Returns the number of obsolete objects deleted.
+pub async fn gc_obsolete_snapshots<S: DiscoveryObjectStore>(
+    store: &S,
+    prefix: &str,
+    confirmed_key: &str,
+    retain_count: usize,
+) -> usize {
+    if retain_count == 0 {
+        return 0;
+    }
+    let Ok(keys) = store.list_keys(prefix).await else {
+        return 0;
+    };
+    let obsolete = select_obsolete_snapshot_keys(keys, confirmed_key, retain_count);
+    let mut deleted = 0usize;
+    for key in obsolete {
+        if store.delete_object(&key).await.is_ok() {
+            deleted = deleted.saturating_add(1);
+        }
+    }
+    deleted
 }

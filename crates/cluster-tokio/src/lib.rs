@@ -26,9 +26,12 @@ pub mod transport;
 
 use std::{
     collections::BTreeMap,
+    fmt,
+    future::Future,
     io,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -38,10 +41,10 @@ use std::{
 
 use cluster_core::{
     AppOutcome, AppRequest, AppResponse, BootstrapStepOutcome, ClusterAction, ClusterBootConfig,
-    ClusterEngine, ControlChannel, DiscoveryObject, DiscoveryObjectStore, DiscoveryStoreError,
-    InboundControl, LocalWalStore, NodeRuntimeInfo, PartitionedApp, PeerCapabilities,
-    S3DiscoveryConfig, S3DiscoveryOrchestrator, SeedPeer, SharedPolicyHook, TransportCapabilities,
-    encode_forwarded_request_head, gc_obsolete_snapshots, http_status_line,
+    ClusterEngine, ControlChannel, DeferredAppTask, DiscoveryObject, DiscoveryObjectStore,
+    DiscoveryStoreError, InboundControl, LocalWalStore, NodeRuntimeInfo, PartitionedApp,
+    PeerCapabilities, S3DiscoveryConfig, S3DiscoveryOrchestrator, SeedPeer, SharedPolicyHook,
+    TransportCapabilities, encode_forwarded_request_head, gc_obsolete_snapshots, http_status_line,
     hydrate_latest_snapshot,
 };
 use glommio_cluster_inspect::{AdminConfig, AdminMode, NvmeInspect};
@@ -54,7 +57,7 @@ use s3_tokio::{TokioS3Clock, TokioS3HttpClient, s3_client_tokio};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{mpsc, oneshot, watch},
+    sync::{Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
     time,
 };
@@ -73,9 +76,18 @@ const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
 const MAX_HTTP_HEAD_BYTES: usize = 16 * 1024;
 const DEFAULT_DISCOVERY_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_DISCOVERY_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CONCURRENT_ASYNC_APP_TASKS: usize = 64;
+
+/// Boxed `Send` future returned by [`TokioAsyncAppHandler`] for [`AppOutcome::DeferAsync`].
+pub type TokioAsyncAppFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'static>>;
+
+/// Async handler executing off-control-loop I/O (e.g., Postgres, S3, HTTP) for
+/// [`AppOutcome::DeferAsync`] without stalling Raft/SWIM heartbeats.
+pub type TokioAsyncAppHandler =
+    Arc<dyn Fn(DeferredAppTask) -> TokioAsyncAppFuture + Send + Sync + 'static>;
 
 /// Configuration for hosting a [`ClusterEngine`] + [`PartitionedApp`] node on Tokio.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TokioHostConfig {
     /// Cluster topology, Ops policy, ports, seeds, admin, and S3 configuration.
     pub boot: ClusterBootConfig,
@@ -104,6 +116,25 @@ pub struct TokioHostConfig {
     /// and transparent cross-node request forwarding (`https://`).
     #[cfg(feature = "tls")]
     pub app_tls: Option<TokioTlsConfig>,
+    /// Optional asynchronous off-control-loop I/O handler invoked when
+    /// [`PartitionedApp::handle_http`] returns [`AppOutcome::DeferAsync`].
+    pub async_handler: Option<TokioAsyncAppHandler>,
+}
+
+impl fmt::Debug for TokioHostConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokioHostConfig")
+            .field("boot", &self.boot)
+            .field("bind_ip", &self.bind_ip)
+            .field("transport", &self.transport)
+            .field("data_dir", &self.data_dir)
+            .field("node_epoch", &self.node_epoch)
+            .field("tick_interval", &self.tick_interval)
+            .field("http_timeout", &self.http_timeout)
+            .field("max_http_body_bytes", &self.max_http_body_bytes)
+            .field("has_async_handler", &self.async_handler.is_some())
+            .finish()
+    }
 }
 
 impl TokioHostConfig {
@@ -124,7 +155,19 @@ impl TokioHostConfig {
             policy_hook: None,
             #[cfg(feature = "tls")]
             app_tls: None,
+            async_handler: None,
         }
+    }
+
+    /// Attaches an asynchronous off-control-loop I/O handler for [`AppOutcome::DeferAsync`].
+    #[must_use]
+    pub fn with_async_handler<F, Fut>(mut self, handler: F) -> Self
+    where
+        F: Fn(DeferredAppTask) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
+    {
+        self.async_handler = Some(Arc::new(move |task| Box::pin(handler(task))));
+        self
     }
 
     /// Attaches a custom fail-closed Ops [`SharedPolicyHook`] to this node.
@@ -259,6 +302,11 @@ enum CoordinatorEvent {
         body: Vec<u8>,
         forwarded: bool,
         no_forward: bool,
+        reply: oneshot::Sender<AppOutcome>,
+    },
+    AsyncAppComplete {
+        task: DeferredAppTask,
+        result: Result<Vec<u8>, String>,
         reply: oneshot::Sender<AppOutcome>,
     },
     AdminHttp {
@@ -761,6 +809,9 @@ where
 
     // Core coordinator task owning `ClusterEngine` + `PartitionedApp` with zero lock contention.
     let tick_interval = cfg.tick_interval.max(Duration::from_millis(5));
+    let async_handler = cfg.async_handler.clone();
+    let async_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_ASYNC_APP_TASKS));
+    let ev_tx_async = ev_tx.clone();
     let mut coord_shutdown = shutdown_rx.clone();
     let driver_label = String::from(transport_caps.name);
     let coord_task = tokio::spawn(async move {
@@ -930,6 +981,188 @@ where
                                         )
                                         .await;
                                     }
+                                }
+                                AppOutcome::DeferAsync(task) => {
+                                    let res = execute_actions(
+                                        acts,
+                                        &transport,
+                                        &wal,
+                                        &s3_tx,
+                                        now_ns,
+                                        &mut tx_packets,
+                                    )
+                                    .await;
+                                    finish_durable_s3_completions(
+                                        res.durable_completions,
+                                        &mut engine,
+                                        &wal,
+                                        &mut pending_durable_s3,
+                                        now_ns,
+                                    )
+                                    .await;
+                                    match &async_handler {
+                                        Some(handler) => {
+                                            if let Ok(permit) =
+                                                Arc::clone(&async_sem).try_acquire_owned()
+                                            {
+                                                let handler = Arc::clone(handler);
+                                                let tx = ev_tx_async.clone();
+                                                tokio::spawn(async move {
+                                                    let _permit = permit;
+                                                    let result = handler(task.clone()).await;
+                                                    let _ = tx.send(
+                                                        CoordinatorEvent::AsyncAppComplete {
+                                                            task,
+                                                            result,
+                                                            reply,
+                                                        },
+                                                    );
+                                                });
+                                            } else {
+                                                let _ = reply.send(AppOutcome::Respond(
+                                                    AppResponse::error_json(
+                                                        "429 Too Many Requests",
+                                                        "async_io_concurrency_limit",
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                        None => {
+                                            let _ = ev_tx_async.send(
+                                                CoordinatorEvent::AsyncAppComplete {
+                                                    task,
+                                                    result: Err(String::from(
+                                                        "async_io_handler_not_configured",
+                                                    )),
+                                                    reply,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                                other => {
+                                    let res = execute_actions(
+                                        acts,
+                                        &transport,
+                                        &wal,
+                                        &s3_tx,
+                                        now_ns,
+                                        &mut tx_packets,
+                                    )
+                                    .await;
+                                    finish_durable_s3_completions(
+                                        res.durable_completions,
+                                        &mut engine,
+                                        &wal,
+                                        &mut pending_durable_s3,
+                                        now_ns,
+                                    )
+                                    .await;
+                                    let _ = reply.send(other);
+                                }
+                            }
+                            Vec::new()
+                        }
+                        CoordinatorEvent::AsyncAppComplete {
+                            task,
+                            result,
+                            reply,
+                        } => {
+                            let (outcome, acts) =
+                                engine.dispatch_async_complete(&mut app, &task, result, now_ns);
+                            match outcome {
+                                AppOutcome::PersistThenRespond {
+                                    tablet_id,
+                                    epoch,
+                                    lsn,
+                                    response,
+                                } => {
+                                    let res = execute_actions(
+                                        acts,
+                                        &transport,
+                                        &wal,
+                                        &s3_tx,
+                                        now_ns,
+                                        &mut tx_packets,
+                                    )
+                                    .await;
+                                    if !res.tablet_wal_ok {
+                                        engine.abort_staged_write(tablet_id, lsn, false);
+                                        let _ = reply.send(AppOutcome::Respond(
+                                            AppResponse::error_json(
+                                                "503 Service Unavailable",
+                                                "wal_persist_failed",
+                                            ),
+                                        ));
+                                    } else {
+                                        let commit_ns = boot_instant
+                                            .elapsed()
+                                            .as_nanos()
+                                            .min(u128::from(u64::MAX))
+                                            as u64;
+                                        match engine.commit_staged_write(
+                                            tablet_id, epoch, lsn, commit_ns,
+                                        ) {
+                                            Ok(_) => {
+                                                let _ = reply.send(AppOutcome::Respond(response));
+                                            }
+                                            Err(err) => {
+                                                let _ = reply.send(AppOutcome::Respond(
+                                                    AppResponse::error_json(
+                                                        "503 Service Unavailable",
+                                                        err,
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                AppOutcome::DeferDurableS3 {
+                                    durable_write_id,
+                                    tablet_id,
+                                    lsn,
+                                    response,
+                                    ..
+                                } => {
+                                    if s3_tx.is_none() {
+                                        engine.abort_staged_write(tablet_id, lsn, false);
+                                        let _ = reply.send(AppOutcome::Respond(
+                                            AppResponse::error_json(
+                                                "503 Service Unavailable",
+                                                "s3_not_enabled",
+                                            ),
+                                        ));
+                                    } else {
+                                        pending_durable_s3.insert(
+                                            durable_write_id,
+                                            PendingDurableReply { reply, response },
+                                        );
+                                        let res = execute_actions(
+                                            acts,
+                                            &transport,
+                                            &wal,
+                                            &s3_tx,
+                                            now_ns,
+                                            &mut tx_packets,
+                                        )
+                                        .await;
+                                        finish_durable_s3_completions(
+                                            res.durable_completions,
+                                            &mut engine,
+                                            &wal,
+                                            &mut pending_durable_s3,
+                                            now_ns,
+                                        )
+                                        .await;
+                                    }
+                                }
+                                AppOutcome::DeferAsync(_) => {
+                                    let _ = reply.send(AppOutcome::Respond(
+                                        AppResponse::error_json(
+                                            "500 Internal Server Error",
+                                            "nested_defer_async_not_supported",
+                                        ),
+                                    ));
                                 }
                                 other => {
                                     let res = execute_actions(
@@ -1623,10 +1856,10 @@ async fn handle_http_conn<S: AsyncRead + AsyncWrite + Unpin>(
         AppOutcome::Respond(resp) | AppOutcome::PersistThenRespond { response: resp, .. } => {
             write_response(&mut stream, resp.status, resp.content_type, &resp.body).await?;
         }
-        AppOutcome::DeferDurableS3 { .. } => {
+        AppOutcome::DeferDurableS3 { .. } | AppOutcome::DeferAsync(_) => {
             let resp = AppResponse::error_json(
                 "500 Internal Server Error",
-                "unresolved_durable_s3_outcome",
+                "unresolved_deferred_outcome",
             );
             write_response(&mut stream, resp.status, resp.content_type, &resp.body).await?;
         }

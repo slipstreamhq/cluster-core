@@ -926,3 +926,165 @@ async fn tokio_ipv6_dynamic_s3_discovery_cold_boot_and_elastic_scale_out_scale_i
     n2.shutdown().await;
     n1.shutdown().await;
 }
+
+#[derive(Default, Debug)]
+struct AsyncEnrichKvApp;
+
+impl cluster_core::PartitionedApp for AsyncEnrichKvApp {
+    type Partition = cluster_core::KvPartition;
+
+    fn service_name(&self) -> &'static str {
+        "async-enrich-kv"
+    }
+
+    fn handle_http(
+        &mut self,
+        req: &cluster_core::AppRequest<'_>,
+        ctx: &mut cluster_core::AppContext<'_, Self::Partition>,
+    ) -> cluster_core::AppOutcome {
+        if req.method == "POST"
+            && let Some(key) = req.path.strip_prefix("/enrich/")
+        {
+            return match ctx.route_key(key) {
+                cluster_core::KeyRoute::Local(h) => {
+                    cluster_core::AppOutcome::DeferAsync(cluster_core::DeferredAppTask {
+                        op_tag: 1,
+                        tablet_id: h.tablet_id(),
+                        epoch: h.epoch(),
+                        payload: key.as_bytes().to_vec(),
+                    })
+                }
+                cluster_core::KeyRoute::Remote {
+                    tablet_id,
+                    owner_node,
+                    owner_http_addr,
+                    epoch,
+                } => ctx.forward_or_conflict(req, tablet_id, epoch, owner_node, owner_http_addr),
+                cluster_core::KeyRoute::OtherCore {
+                    target_core,
+                    tablet_id,
+                } => cluster_core::AppOutcome::ForwardLocalCore {
+                    target_core,
+                    tablet_id,
+                },
+                _ => cluster_core::AppOutcome::Respond(
+                    cluster_core::AppResponse::service_unavailable("unavailable"),
+                ),
+            };
+        }
+        KvApp.handle_http(req, ctx)
+    }
+
+    fn on_async_complete(
+        &mut self,
+        task: &cluster_core::DeferredAppTask,
+        async_result: Result<Vec<u8>, String>,
+        ctx: &mut cluster_core::AppContext<'_, Self::Partition>,
+    ) -> cluster_core::AppOutcome {
+        let val = match async_result {
+            Ok(v) => v,
+            Err(err) => {
+                return cluster_core::AppOutcome::Respond(
+                    cluster_core::AppResponse::error_json("502 Bad Gateway", &err),
+                );
+            }
+        };
+        let key = String::from_utf8_lossy(&task.payload).into_owned();
+        let Some(mut h) = ctx.local_tablet_mut(task.tablet_id) else {
+            return cluster_core::AppOutcome::Respond(
+                cluster_core::AppResponse::service_unavailable("ownership_lost_mid_async"),
+            );
+        };
+        if h.epoch() != task.epoch {
+            return cluster_core::AppOutcome::Respond(
+                cluster_core::AppResponse::conflict("epoch_changed_mid_async"),
+            );
+        }
+        let wal_rec = cluster_core::KvPartition::encode_wal_put(&key, &val);
+        let epoch = h.epoch();
+        let tid = h.tablet_id();
+        match h.stage_wal_write(wal_rec) {
+            Ok(lsn) => cluster_core::AppOutcome::PersistThenRespond {
+                tablet_id: tid,
+                epoch,
+                lsn,
+                response: cluster_core::AppResponse::ok_bytes(val),
+            },
+            Err(err) => cluster_core::AppOutcome::Respond(
+                cluster_core::AppResponse::service_unavailable(err),
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn tokio_partitioned_app_defer_async_io_does_not_stall_control_loop() {
+    let tmp = std::env::temp_dir().join(format!(
+        "cluster_tokio_defer_async_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let boot = ClusterBootConfig {
+        cluster_name: String::from("defer-async-test"),
+        node_id: Some(1),
+        num_tablets: 4,
+        swim_port: 0,
+        raft_port: 0,
+        app_port: 0,
+        admin: AdminConfig::dedicated(0, "/_glommio"),
+        initial_voters: vec![1],
+        ..ClusterBootConfig::default()
+    };
+    let host = TokioHostConfig::new(boot, IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .with_data_dir(tmp.clone())
+        .with_async_handler(|task| async move {
+            // Simulate an external async Postgres / S3 / HTTP lookup off the control loop.
+            time::sleep(Duration::from_millis(80)).await;
+            let key = String::from_utf8_lossy(&task.payload);
+            Ok(format!("enriched:{key}:op{}", task.op_tag).into_bytes())
+        });
+
+    let node = spawn_tokio_cluster_node(AsyncEnrichKvApp, host)
+        .await
+        .expect("spawn defer-async node");
+
+    // Wait for single-node Raft leader readiness.
+    for _ in 0..50 {
+        if let Some(snap) = fetch_inspect(node.admin_addr().unwrap()).await
+            && snap.raft.leader_id == Some(1)
+            && snap.raft.last_applied >= 1
+        {
+            break;
+        }
+        time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let app_addr = node.app_addr();
+    // Fire a slow 80ms DeferAsync request concurrently with a fast synchronous PUT.
+    let slow_task = tokio::spawn(async move {
+        http_call(app_addr, "POST", "/enrich/alpha", b"").await
+    });
+    time::sleep(Duration::from_millis(10)).await;
+    let t0 = time::Instant::now();
+    let (fast_st, _) = http_call(app_addr, "PUT", "/kv/fast", b"ok").await;
+    let fast_ms = t0.elapsed().as_millis();
+    assert_eq!(fast_st, 200);
+    assert!(
+        fast_ms < 60,
+        "synchronous PUT stalled behind 80ms DeferAsync task ({fast_ms}ms)"
+    );
+
+    let (slow_st, slow_body) = slow_task.await.unwrap();
+    assert_eq!(slow_st, 200);
+    assert_eq!(slow_body, b"enriched:alpha:op1");
+
+    // Verify on_async_complete persisted the enriched value durably into the tablet.
+    let (get_st, get_body) = http_call(app_addr, "GET", "/kv/alpha", b"").await;
+    assert_eq!(get_st, 200);
+    assert_eq!(get_body, b"enriched:alpha:op1");
+
+    node.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

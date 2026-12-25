@@ -612,6 +612,20 @@ impl<P: PartitionState> LocalShardEngine<P> {
         }
     }
 
+    /// Dispatches an async I/O completion from [`AppOutcome::DeferAsync`] back
+    /// into [`PartitionedApp::on_async_complete`] on this RSS shard.
+    pub fn dispatch_async_complete<A: PartitionedApp<Partition = P>>(
+        &mut self,
+        app: &mut A,
+        task: &crate::partitioned::app::DeferredAppTask,
+        async_result: Result<Vec<u8>, String>,
+        now_ns: u64,
+    ) -> (AppOutcome, Vec<ShardEffect>) {
+        let mut ctx = AppContext::new_shard(self, now_ns);
+        let outcome = app.on_async_complete(task, async_result, &mut ctx);
+        (outcome, ctx.into_shard_effects())
+    }
+
     /// Drops local state for a tablet that finished migrating to another node.
     pub fn drop_tablet(&mut self, tablet_id: u32) {
         self.topology.draining_tablets.remove(&tablet_id);

@@ -957,6 +957,21 @@ impl<P: PartitionState> ClusterEngine<P> {
     }
 
     /// Runs `app`'s periodic timer hook (~50 Hz) on Core 0.
+    /// Dispatches an async I/O completion from [`AppOutcome::DeferAsync`] back
+    /// into [`PartitionedApp::on_async_complete`] on Core 0.
+    pub fn dispatch_async_complete<A: PartitionedApp<Partition = P>>(
+        &mut self,
+        app: &mut A,
+        task: &crate::partitioned::app::DeferredAppTask,
+        async_result: Result<Vec<u8>, String>,
+        now_ns: u64,
+    ) -> (AppOutcome, Vec<ClusterAction>) {
+        let mut ctx = AppContext::new(self, now_ns);
+        let outcome = app.on_async_complete(task, async_result, &mut ctx);
+        (outcome, ctx.into_actions())
+    }
+
+    /// Invokes [`PartitionedApp::on_tick`] on Core 0 and returns any emitted actions.
     pub fn dispatch_app_tick<A: PartitionedApp<Partition = P>>(
         &mut self,
         app: &mut A,
@@ -2241,6 +2256,12 @@ impl ClusterEngine<KvPartition> {
                     actions,
                 }
             }
+            AppOutcome::DeferAsync(_) => AppHttpResponse {
+                status: "503 Service Unavailable",
+                content_type: "application/json",
+                body: b"{\"error\":\"sync_helper_cannot_defer_async\"}".to_vec(),
+                actions,
+            },
             AppOutcome::Forward { .. } | AppOutcome::ForwardLocalCore { .. } => AppHttpResponse {
                 status: "409 Conflict",
                 content_type: "application/json",

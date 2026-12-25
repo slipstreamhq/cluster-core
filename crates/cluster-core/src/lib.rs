@@ -82,7 +82,7 @@ pub use glommio_cluster_inspect;
 #[cfg(feature = "partitioned")]
 pub use crate::partitioned::{
     AppContext, AppHttpResponse, AppOutcome, AppRequest, AppResponse, ClusterAction, ClusterEngine,
-    ClusterSafetyViolation, DurableS3Completion, KeyRoute, KvApp, KvOp, KvOpKind, KvOutcome, KvPartition,
+    ClusterSafetyViolation, DeferredAppTask, DurableS3Completion, KeyRoute, KvApp, KvOp, KvOpKind, KvOutcome, KvPartition,
     LinearizabilityError, LinearizabilityHistory, LocalShardEngine, MetalApp, PartitionHandle,
     PartitionState, PartitionedApp, RemoteShardTabletMeta, SetHistory, SetOp, SetOpKind,
     SetOutcome, ShardEffect, ShardTopologySnapshot, SimAppCluster, SimFaultConfig, TabletData,

@@ -19,8 +19,8 @@ pub mod tablet_store;
 pub use self::host_wal::{LocalWalStore, RecoveredLocalWal};
 pub use self::{
     app::{
-        AppContext, AppOutcome, AppRequest, AppResponse, KeyRoute, KvApp, MetalApp,
-        PartitionHandle, PartitionedApp, encode_forwarded_request_head, http_status_line,
+        AppContext, AppOutcome, AppRequest, AppResponse, DeferredAppTask, KeyRoute, KvApp,
+        MetalApp, PartitionHandle, PartitionedApp, encode_forwarded_request_head, http_status_line,
     },
     engine::{AppHttpResponse, ClusterAction, ClusterEngine, DurableS3Completion},
     linearizability::{

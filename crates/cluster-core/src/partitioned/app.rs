@@ -118,6 +118,21 @@ pub fn encode_forwarded_request_head(
         .map_err(|e| alloc::format!("{e}"))
 }
 
+/// Descriptor returned in [`AppOutcome::DeferAsync`] delegating asynchronous
+/// I/O (e.g. external HTTP, S3, or PostgreSQL calls) off the Raft/SWIM
+/// control loop onto the host runtime's concurrent async executor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeferredAppTask {
+    /// Application-defined operation discriminant (`0..=u16::MAX`).
+    pub op_tag: u16,
+    /// Routed virtual tablet ID (`u32::MAX` when unpartitioned).
+    pub tablet_id: u32,
+    /// Committed tablet ownership epoch at dispatch time (`0` when unpartitioned).
+    pub epoch: u64,
+    /// Opaque binary payload prepared by [`PartitionedApp::handle_http`].
+    pub payload: Vec<u8>,
+}
+
 /// Outcome of handling one HTTP request inside [`PartitionedApp::handle_http`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppOutcome {
@@ -152,6 +167,11 @@ pub enum AppOutcome {
         /// Success response to send once S3 + local WAL commit succeed.
         response: AppResponse,
     },
+    /// Defer the HTTP connection asynchronously while the host runtime executes
+    /// arbitrary off-control-loop async I/O (e.g. PostgreSQL, S3, or external
+    /// HTTP) and delivers the result back to [`PartitionedApp::on_async_complete`]
+    /// without stalling Raft/SWIM heartbeats.
+    DeferAsync(DeferredAppTask),
     /// Transparently forward the HTTP request to the tablet's owning node.
     Forward {
         /// Owning cluster node ID.
@@ -1039,6 +1059,26 @@ pub trait PartitionedApp: Default + fmt::Debug + 'static {
         req: &AppRequest<'_>,
         ctx: &mut AppContext<'_, Self::Partition>,
     ) -> AppOutcome;
+
+    /// Handles completion of an asynchronous off-control-loop I/O task returned
+    /// via [`AppOutcome::DeferAsync`].
+    ///
+    /// Runs back on the owning shard/engine with fresh [`AppContext`] so the
+    /// application can either synthesize an immediate [`AppOutcome::Respond`]
+    /// or perform an epoch-fenced follow-up mutation (`PersistThenRespond` /
+    /// `DeferDurableS3`) after verifying ownership did not change mid-I/O.
+    fn on_async_complete(
+        &mut self,
+        task: &DeferredAppTask,
+        async_result: Result<Vec<u8>, String>,
+        ctx: &mut AppContext<'_, Self::Partition>,
+    ) -> AppOutcome {
+        let _ = (task, ctx);
+        match async_result {
+            Ok(body) => AppOutcome::Respond(AppResponse::ok_json(body)),
+            Err(err) => AppOutcome::Respond(AppResponse::error_json("502 Bad Gateway", &err)),
+        }
+    }
 
     /// Optional periodic timer hook invoked on Core 0 (~50 Hz / every 20 ms).
     fn on_tick(&mut self, _now_ms: u64, _ctx: &mut AppContext<'_, Self::Partition>) {}

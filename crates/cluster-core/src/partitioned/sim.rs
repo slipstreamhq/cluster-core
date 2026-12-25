@@ -24,7 +24,7 @@ use tablet_topology::{NodeId, TabletId};
 use crate::{
     discovery::{ClusterBootConfig, SeedPeer, select_obsolete_snapshot_keys},
     partitioned::{
-        app::{AppOutcome, AppRequest, AppResponse, PartitionedApp},
+        app::{AppOutcome, AppRequest, AppResponse, DeferredAppTask, PartitionedApp},
         engine::{ClusterAction, ClusterEngine},
         linearizability::ClusterSafetyViolation,
         tablet_store::{TabletWalRecord, decode_tablet_wal_body, encode_tablet_wal_body},
@@ -118,6 +118,9 @@ struct PendingS3 {
     kind: PendingS3Kind,
 }
 
+type SimAsyncHandler =
+    alloc::boxed::Box<dyn FnMut(u32, &DeferredAppTask) -> Result<Vec<u8>, String>>;
+
 /// Deterministic in-memory cluster simulator hosting any [`PartitionedApp`]
 /// over simulated UDP or 1-port `MuxCodec` transport, S3 or P2P handoff, WAL,
 /// network partitions, clock skew, and S3 fault injection.
@@ -142,6 +145,7 @@ pub struct SimAppCluster<A: PartitionedApp> {
     pending_s3: Vec<PendingS3>,
     pending_durable_http: BTreeMap<(u32, u64), Result<AppResponse, AppResponse>>,
     durable_http_templates: BTreeMap<(u32, u64), AppResponse>,
+    async_handler: Option<SimAsyncHandler>,
     leaders_by_term: BTreeMap<u64, u32>,
     max_active_epoch: BTreeMap<u32, u64>,
 }
@@ -184,6 +188,7 @@ impl<A: PartitionedApp> SimAppCluster<A> {
             pending_s3: Vec::new(),
             pending_durable_http: BTreeMap::new(),
             durable_http_templates: BTreeMap::new(),
+            async_handler: None,
             leaders_by_term: BTreeMap::new(),
             max_active_epoch: BTreeMap::new(),
         }
@@ -205,6 +210,15 @@ impl<A: PartitionedApp> SimAppCluster<A> {
     pub const fn with_faults(mut self, faults: SimFaultConfig) -> Self {
         self.faults = faults;
         self
+    }
+
+    /// Attaches a deterministic handler executed whenever [`PartitionedApp::handle_http`]
+    /// returns [`AppOutcome::DeferAsync`].
+    pub fn set_async_handler<F>(&mut self, handler: F)
+    where
+        F: FnMut(u32, &DeferredAppTask) -> Result<Vec<u8>, String> + 'static,
+    {
+        self.async_handler = Some(alloc::boxed::Box::new(handler));
     }
 
     /// Mutably borrows the active [`SimFaultConfig`] so nemesis schedules can
@@ -1039,11 +1053,13 @@ impl<A: PartitionedApp> SimAppCluster<A> {
             let local_ns = node.local_now_ns;
             node.engine.dispatch_http(&mut node.app, &req, local_ns)
         };
-        self.finish_http_outcome(node_id, method, path, raw_path, body, outcome, actions, false)
+        self.finish_http_outcome_depth(
+            node_id, method, path, raw_path, body, outcome, actions, false, 0,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_http_outcome(
+    fn finish_http_outcome_depth(
         &mut self,
         node_id: u32,
         method: &str,
@@ -1053,6 +1069,7 @@ impl<A: PartitionedApp> SimAppCluster<A> {
         outcome: AppOutcome,
         actions: Vec<ClusterAction>,
         is_forwarded: bool,
+        async_depth: u8,
     ) -> AppResponse {
         match outcome {
             AppOutcome::Respond(resp) => {
@@ -1125,6 +1142,42 @@ impl<A: PartitionedApp> SimAppCluster<A> {
                     .remove(&(node_id, durable_write_id));
                 AppResponse::error_json("504 Gateway Timeout", "durable_s3_timeout")
             }
+            AppOutcome::DeferAsync(task) => {
+                if !actions.is_empty() {
+                    let queue = actions.into_iter().map(|a| (node_id, a)).collect();
+                    self.drain_actions(queue);
+                }
+                if async_depth >= 4 {
+                    return AppResponse::error_json(
+                        "500 Internal Server Error",
+                        "defer_async_depth_exceeded",
+                    );
+                }
+                let result = match self.async_handler.as_mut() {
+                    Some(handler) => handler(node_id, &task),
+                    None => Err(String::from("async_handler_not_configured")),
+                };
+                self.step(5);
+                let (next_out, next_acts) = {
+                    let Some(node) = self.nodes.get_mut(&node_id) else {
+                        return AppResponse::service_unavailable("node offline");
+                    };
+                    let local_ns = node.local_now_ns;
+                    node.engine
+                        .dispatch_async_complete(&mut node.app, &task, result, local_ns)
+                };
+                self.finish_http_outcome_depth(
+                    node_id,
+                    method,
+                    path,
+                    raw_path,
+                    body,
+                    next_out,
+                    next_acts,
+                    is_forwarded,
+                    async_depth + 1,
+                )
+            }
             AppOutcome::Forward { owner_node, .. } => {
                 if !actions.is_empty() {
                     let queue = actions.into_iter().map(|a| (node_id, a)).collect();
@@ -1150,8 +1203,16 @@ impl<A: PartitionedApp> SimAppCluster<A> {
                         .engine
                         .dispatch_http(&mut owner.app, &fwd_req, local_ns)
                 };
-                self.finish_http_outcome(
-                    owner_node, method, path, raw_path, body, fwd_out, fwd_acts, true,
+                self.finish_http_outcome_depth(
+                    owner_node,
+                    method,
+                    path,
+                    raw_path,
+                    body,
+                    fwd_out,
+                    fwd_acts,
+                    true,
+                    async_depth,
                 )
             }
             AppOutcome::ForwardLocalCore { .. } => {

@@ -21,7 +21,7 @@ quic        = ["tls", "dep:bytes", "dep:quinn-proto"]
 [dependencies]
 bytes                   = { version = "1", optional = true }
 glommio-cluster-inspect = { git = "https://github.com/slipstreamhq/cluster-inspect.git", rev = "57ba523", default-features = false }
-http1-core              = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "1a699c6", default-features = false, optional = true }
+http1-core              = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "361ab8a", default-features = false, optional = true }
 journal-core            = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33" }
 quinn-proto             = { version = "0.11", default-features = false, features = ["rustls-ring"], optional = true }
 raft-fsm                = { git = "https://github.com/slipstreamhq/raft-core.git", rev = "709e90b" }
@@ -35,4 +35,4 @@ tablet-topology         = { git = "https://github.com/slipstreamhq/tablet-topolo
 
 [dev-dependencies]
 futures-lite = "2"
-s3-core      = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "10031c8", default-features = false }
+s3-core      = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "502c2a7", default-features = false }

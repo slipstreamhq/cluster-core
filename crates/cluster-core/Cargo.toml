@@ -13,13 +13,14 @@ categories             = ["no-std", "network-programming", "concurrency"]
 
 [features]
 default     = ["std", "partitioned"]
-std         = ["glommio-cluster-inspect/std", "http1-core?/std", "serde/std", "serde_json?/std"]
-partitioned = ["dep:http1-core", "dep:serde_json"]
+std         = ["dst-sim?/std", "glommio-cluster-inspect/std", "http1-core?/std", "serde/std", "serde_json?/std"]
+partitioned = ["dep:dst-sim", "dep:http1-core", "dep:serde_json"]
 tls         = ["std", "dep:rustls", "dep:rustls-pki-types"]
 quic        = ["tls", "dep:bytes", "dep:quinn-proto"]
 
 [dependencies]
 bytes                   = { version = "1", optional = true }
+dst-sim                 = { git = "https://github.com/slipstreamhq/dst-sim.git", rev = "2fdc323", default-features = false, optional = true }
 glommio-cluster-inspect = { git = "https://github.com/slipstreamhq/cluster-inspect.git", rev = "57ba523", default-features = false }
 http1-core              = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "361ab8a", default-features = false, optional = true }
 journal-core            = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33" }

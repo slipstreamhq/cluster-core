@@ -80,6 +80,9 @@ pub use crate::{
 pub use glommio_cluster_inspect;
 
 #[cfg(feature = "partitioned")]
+pub use dst_sim;
+
+#[cfg(feature = "partitioned")]
 pub use crate::partitioned::{
     AppContext, AppHttpResponse, AppOutcome, AppRequest, AppResponse, ClusterAction, ClusterEngine,
     ClusterSafetyViolation, DeferredAppTask, DurableS3Completion, KeyRoute, KvApp, KvOp, KvOpKind, KvOutcome, KvPartition,
